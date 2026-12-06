@@ -30,12 +30,30 @@ int sd_ensure_dirs(void)
 {
     queue_init_with_spinlock(&g_sd_write_queue, 0x1014, 16,
                              spin_lock_claim_unused(true));
-    bool ok = f_mount(&g_fs, "", 1) == FR_OK;
+    // Bus conditioning for cranky cards: SD spec wants DAT1/DAT2 (GPIO13/14 on the bench
+    // board's slot) and DO/MISO (GPIO12) held high during SPI-mode init; floating they can
+    // keep some cards from ever leaving SD mode. Harmless on hardware that doesn't route them.
+    gpio_pull_up(12); gpio_pull_up(13); gpio_pull_up(14);
+    printf("[sd] pre-init line levels: MISO(12)=%d D1(13)=%d D2(14)=%d CS(%d)\n",
+           gpio_get(12), gpio_get(13), gpio_get(14), (int)
+#ifdef SD_CS_GPIO
+           SD_CS_GPIO
+#else
+           13
+#endif
+           );
+    FRESULT r = FR_NOT_READY;
+    for (int try = 0; try < 3 && r != FR_OK; try++) {
+        if (try) sleep_ms(150);
+        r = f_mount(&g_fs, "", 1);
+        if (r != FR_OK) printf("[sd] f_mount try %d failed: FRESULT=%d\n", try + 1, r);
+    }
+    bool ok = r == FR_OK;
     // original accepts FR_OK or FR_EXIST on each mkdir ((res & 0xf7) == 0, FR_EXIST == 8)
-    ok = ok && ((f_mkdir("/Microsap") & 0xf7) == 0);
-    ok = ok && ((f_mkdir("/Microsap/internal") & 0xf7) == 0);
-    ok = ok && ((f_mkdir("/Microsap/gameid") & 0xf7) == 0);
-    ok = ok && (f_chdir("/Microsap") == FR_OK);
+    if (ok && ((r = f_mkdir("/Microsap")) & 0xf7) != 0)          { ok = false; printf("[sd] mkdir /Microsap: %d\n", r); }
+    if (ok && ((r = f_mkdir("/Microsap/internal")) & 0xf7) != 0) { ok = false; printf("[sd] mkdir internal: %d\n", r); }
+    if (ok && ((r = f_mkdir("/Microsap/gameid")) & 0xf7) != 0)   { ok = false; printf("[sd] mkdir gameid: %d\n", r); }
+    if (ok && (r = f_chdir("/Microsap")) != FR_OK)               { ok = false; printf("[sd] chdir: %d\n", r); }
     g_storage_status = ok ? 2 : 1;
     return ok ? 0 : -1;
 }

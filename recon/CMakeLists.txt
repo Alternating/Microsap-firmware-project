@@ -133,6 +133,18 @@ target_link_libraries(pico2maple PRIVATE
 include_directories(${CMAKE_CURRENT_LIST_DIR}/src)
 add_subdirectory(${BLUEPAD32_ROOT}/src/components/bluepad32 libbluepad32)
 add_subdirectory(${SDFATFS_ROOT}/src build_sdfatfs)
+# SD bring-up debugging: route the carlk3 library's DBG_PRINTF/EMSG through stdio so card-init
+# failures (CMD0 timeouts etc.) show on the UART console instead of failing silently.
+# Bench dev board ("TAP TAP" RP2350, onboard microSD) wires SD CS to GPIO15; real
+# Microsap/pico2maple hardware uses GPIO13 (the default). e.g. -DSD_CS_GPIO=15
+set(SD_CS_GPIO "" CACHE STRING "override the SD chip-select GPIO (default 13)")
+if(SD_CS_GPIO)
+    target_compile_definitions(pico2maple PRIVATE SD_CS_GPIO=${SD_CS_GPIO})
+endif()
+option(SD_DEBUG "Verbose no-OS-FatFS debug output on the console" OFF)
+if(SD_DEBUG)
+    target_compile_definitions(no-OS-FatFS-SD-SDIO-SPI-RPi-Pico INTERFACE USE_PRINTF=1 USE_DBG_PRINTF=1)
+endif()
 
 # Console on UART0 (GPIO0/1); USB peripheral stays free for host mode.
 pico_enable_stdio_uart(pico2maple 1)

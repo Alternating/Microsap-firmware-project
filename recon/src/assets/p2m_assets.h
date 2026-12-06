@@ -39,6 +39,7 @@ extern const uint8_t g_icon_dev_kbd[64];    // keyboard
 extern const uint8_t g_icon_dev_mouse[64];  // mouse
 extern const uint8_t g_icon_stor_int[64];   // "INT" storage label
 extern const uint8_t g_icon_stor_intsd[64]; // "INT"/"SD" storage label
+extern const uint8_t g_icon_port_a[64], g_icon_port_b[64], g_icon_port_c[64], g_icon_port_d[64];
 
 extern const char g_cfg_sample_text[];  // embedded sample cfg (@0x100a16f4)
 

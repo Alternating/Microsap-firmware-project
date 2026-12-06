@@ -110,6 +110,14 @@ int main(void)
                 else if (k & 2u)                        dev = OLED_DEV_MOUSE;
             }
             if (dev != last_dev) { last_dev = dev; oled_draw_device_icon(dev); }
+
+            // Dreamcast port letter (A-D) at the top of the status column once the console
+            // has addressed us (BIOS-style "A-1" naming).
+            extern uint8_t maple_get_port(void);
+            extern void oled_draw_port(unsigned port);
+            static uint8_t last_port = 0xfe;
+            uint8_t port = maple_get_port();
+            if (port != last_port) { last_port = port; oled_draw_port(port); }
         }
 
         // heartbeat every ~3s so the log shows the loop is alive + current status

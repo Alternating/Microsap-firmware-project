@@ -317,6 +317,13 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
 // from 0x10001660 (FUN_10001660)
 volatile uint32_t g_maple_tx_count;     // every frame we actually transmit (any command)
 volatile uint32_t g_maple_cmd_hist[256]; // RX count per Maple command byte
+
+// Which Dreamcast port (0..3 = A..D) is addressing us; 0xff until the first DEVICE_REQUEST.
+// Read by core0 for the OLED port-letter display.
+uint8_t maple_get_port(void)
+{
+    return g_maple_dev_req ? g_maple_port : 0xff;
+}
 static uint64_t g_rx_frame_us;          // when the current RX frame's parse began
 static uint64_t g_prev_txend_us;        // when our previous TX finished (bus released)
 // One-shot captures of the exact staged TX bytes (header+payload+xor) for the first

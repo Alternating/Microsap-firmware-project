@@ -288,6 +288,25 @@ void oled_draw_bank(unsigned bank)
     }
 }
 
+// Dreamcast port letter (A-D) at the top of the right column (pages 0/1) — replaces the
+// "VMU" chrome once the console has addressed us, so the display mirrors the BIOS's
+// "A-1" port-slot naming. port: 0..3 = A..D; anything else restores the "VMU" chrome.
+void oled_draw_port(unsigned port)
+{
+    if (!g_oled_fb) return;
+    static const uint8_t *const letter[4] = {
+        g_icon_port_a, g_icon_port_b, g_icon_port_c, g_icon_port_d,
+    };
+    if (port < 4) {
+        fb_blit(0xCE,  letter[port],      0x20);
+        fb_blit(0x1CE, letter[port] + 32, 0x20);
+    } else {
+        fb_blit(0xCE,  g_icon_attach_off_a, 0x20);
+        fb_blit(0x1CE, g_icon_attach_off_b, 0x20);
+    }
+    oled_refresh_kick();
+}
+
 // Storage-medium label, pages 6/7 of the right column (replaces the original's garbled
 // SD-dirty + medium icons — this firmware uses internal flash AND SD at once, so a text
 // label is clearer): "INT" alone, or "INT" over "SD" when the card is mounted.
