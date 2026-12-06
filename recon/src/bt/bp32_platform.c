@@ -96,6 +96,12 @@ static void p2m_on_device_disconnected(uni_hid_device_t *d)
 static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
 {
     s_active = d; s_connected = true;
+    // BR/EDR lazy-descriptor diagnostic: the intermittent "X/Y and shoulders dead until
+    // reconnect" on dual-mode pads is suspected to be a pad going ready without its HID
+    // descriptor on the classic path. desc_len=0 here on a bad connection is the proof.
+    printf("[bt] ready: %s vid=%04x pid=%04x ctype=%d transport=%s desc_len=%d\n",
+           d->name, d->vendor_id, d->product_id, (int)d->controller_type,
+           d->hids_cid ? "BLE" : "BR/EDR", (int)d->hid_descriptor_len);
     pulsar_link_attach(d);    // BLE only; discovery decides whether it is a Pulsar
     return UNI_ERROR_SUCCESS;
 }
