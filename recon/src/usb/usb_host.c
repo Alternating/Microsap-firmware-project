@@ -9,7 +9,7 @@
 
 #define MAX_INSTANCES 8
 
-typedef enum { DEV_NONE = 0, DEV_KEYBOARD, DEV_MOUSE, DEV_GAMEPAD } dev_kind_t;
+typedef enum { DEV_NONE = 0, DEV_KEYBOARD, DEV_MOUSE, DEV_GAMEPAD, DEV_OTHER } dev_kind_t;
 
 typedef struct {
     uint8_t    dev_addr, instance;
@@ -144,10 +144,33 @@ void usb_xinput_report(const void *xid_report, p2m_gamepad_t *gp)
 }
 
 // --- TinyUSB host HID callbacks ---
+// Classify a no-boot-protocol HID interface by its report descriptor's top-level usage.
+// Keyboards commonly expose a second interface (media/consumer keys) with protocol NONE;
+// blanket-classifying those as gamepads made a plugged-in keyboard show the pad icon
+// (bench 2026-12-06). Only Generic Desktop Joystick/Gamepad/Multi-axis become DEV_GAMEPAD.
+static dev_kind_t desc_report_kind(const uint8_t *d, uint16_t len)
+{
+    for (uint16_t i = 0; i + 1 < len && i < 24; ) {
+        uint8_t item = d[i], sz = item & 3;
+        if (sz == 3) sz = 4;
+        if (item == 0x05 && d[i + 1] != 0x01)   // Usage Page != Generic Desktop
+            return DEV_OTHER;                   // (consumer control, vendor, ...)
+        if (item == 0x09) {                     // first top-level Usage decides
+            switch (d[i + 1]) {
+            case 0x02: return DEV_MOUSE;
+            case 0x06: case 0x07: return DEV_KEYBOARD;   // keyboard / keypad
+            case 0x04: case 0x05: case 0x08: return DEV_GAMEPAD;  // joystick/gamepad/multi-axis
+            default:   return DEV_OTHER;
+            }
+        }
+        i += 1 + sz;
+    }
+    return DEV_OTHER;
+}
+
 void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance,
                       const uint8_t *desc_report, uint16_t desc_len)
 {
-    (void)desc_report; (void)desc_len;
     int i = slot_find(dev_addr, instance);
     if (i < 0) i = slot_alloc(dev_addr, instance);
     if (i < 0) return;
@@ -156,8 +179,13 @@ void tuh_hid_mount_cb(uint8_t dev_addr, uint8_t instance,
     switch (tuh_hid_interface_protocol(dev_addr, instance)) {
     case HID_ITF_PROTOCOL_KEYBOARD: s_devs[i].kind = DEV_KEYBOARD; break;
     case HID_ITF_PROTOCOL_MOUSE:    s_devs[i].kind = DEV_MOUSE;    break;
-    default:                        s_devs[i].kind = DEV_GAMEPAD; s_has_gamepad = true; break;
+    default:
+        s_devs[i].kind = desc_report_kind(desc_report, desc_len);
+        if (s_devs[i].kind == DEV_GAMEPAD) s_has_gamepad = true;
+        break;
     }
+    printf("[usb] hid mount addr=%u itf=%u vid=%04x pid=%04x kind=%d\n",
+           dev_addr, instance, s_devs[i].vid, s_devs[i].pid, s_devs[i].kind);
     tuh_hid_receive_report(dev_addr, instance);
 }
 
