@@ -48,7 +48,10 @@ static const char devinfo_license[60 + 1] =
 static void fill_devinfo_body(uint8_t *body)
 {
     memset(body, 0, 112);
-    body[3]  = 0x0e;                     // functions: storage|LCD|clock (BE u32 0x0E000000)
+    body[3]  = 0x0e;                     // functions: storage|LCD|clock — byte-3 placement
+                                         // matches the controller funccode store (verified
+                                         // convention; a body[0] "fix" on 2026-12-06 was wrong
+                                         // and briefly broke the word for KOS readers)
     body[4]  = 0x7e; body[5] = 0x7e;     // storage fdata 0x403f7e7e
     body[6]  = 0x3f; body[7] = 0x40;
     body[9]  = 0x05; body[10] = 0x10;    // LCD fdata 0x00100500

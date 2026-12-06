@@ -55,9 +55,14 @@ volatile uint32_t g_maple_blk_reads;    // BLOCK_READ count (storage func)
 volatile uint32_t g_maple_blk_read_errs;// BLOCK_READs we answered with a file error
 volatile uint32_t g_maple_last_rspec;   // raw spec word of the latest storage read
 volatile uint32_t g_maple_minfo_reqs;   // GET_MEDIA_INFO (storage) count
+volatile uint32_t g_maple_lcd_minfo;    // GET_MEDIA_INFO (LCD func) count
+volatile uint32_t g_maple_lcd_writes;   // BLOCK_WRITE (LCD func) count
 uint8_t *g_vmu_image_dbg;               // debug window into the VMU image (set at core1 init)
 // @0x20001668: attached sub-peripheral mask (P2M_SUBPERIPH_*); also patches sender AP on TX
 uint8_t g_subperiph_mask;
+// After an RX resync, hide the subdevice bits from this many main DEVICE_STATUS replies so
+// the console re-probes the VMU slot (KOS 2.x otherwise never retries a lost probe).
+static volatile uint8_t g_subdev_renudge;
 // true when controller slot 2 hosts a second (SD-backed) VMU instead of the rumble pack
 static bool g_dual_vmu;
 // Rewrite a response header's source-AP byte (bits 8..15) to `src` (slot nibble: 0x01 / 0x02).
@@ -181,6 +186,11 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                 synced = true; idx = 0; expect = 5; prev = raw;
             } else {                                     // garbage: clear FIFO, resync
                 g_maple_rx_resync++;
+                // We provably dropped (part of) a frame. KOS 2.x probes a subdevice exactly
+                // once — if the lost frame was its VMU probe (or our reply to it), the VMU
+                // stays invisible forever. Hide the VMU bit from the next few main-device
+                // replies, then restore it: the mask change makes KOS re-probe the slot.
+                g_subdev_renudge = 3;
                 // one-shot diagnostic: dump the first rejected words so we can see what the
                 // console's start pattern looks like through our decoder
                 static uint32_t rej[24];
@@ -210,8 +220,18 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
 
 // ---- TX -----------------------------------------------------------------------
 // from 0x10001660 (FUN_10001660)
+volatile uint32_t g_maple_tx_count;     // every frame we actually transmit (any command)
+volatile uint32_t g_maple_cmd_hist[256]; // RX count per Maple command byte
+static uint64_t g_rx_frame_us;          // when the current RX frame's parse began
+static uint64_t g_prev_txend_us;        // when our previous TX finished (bus released)
+// One-shot captures of the exact staged TX bytes (header+payload+xor) for the first
+// main-device and first VMU DEVICE_STATUS replies; core0's heartbeat prints then clears.
+uint8_t g_txdump_main[120], g_txdump_vmu[120];
+volatile uint8_t g_txdump_main_len, g_txdump_vmu_len;
+
 void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
 {
+    g_maple_tx_count++;
     PIO pio = tx->pio;
     uint sm = tx->sm;
     uint pin = g_maple_pin;
@@ -223,8 +243,14 @@ void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
     uint8_t src = hdr[1];
     hdr[2] = port_bits | (hdr[2] & 0x3f);
     hdr[1] = port_bits | (src & 0x3f);
-    if (src & 0x20)                                    // "I am a sub-peripheral" flag path
-        hdr[1] = port_bits | (src & 0x20) | g_subperiph_mask;
+    if (src & 0x20) {                                  // "I am a sub-peripheral" flag path
+        uint8_t mask = g_subperiph_mask;
+        if (g_subdev_renudge && hdr[3] == 0x05) {      // DEVICE_STATUS reply during a renudge:
+            mask = 0;                                  // hide subdevices -> console re-probes
+            g_subdev_renudge--;                        // them when the bits come back
+        }
+        hdr[1] = port_bits | (src & 0x20) | mask;
+    }
 
     // Route both pins to the TX PIO's gpio function (func computed from PIO base),
     // preset both lines high as outputs, enable the SM.
@@ -277,6 +303,7 @@ void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
     gpio_set_pulls(pin + 1, false, true); // TODO(verify @0x100017d8): args read as pull-DOWN
     pio_sm_set_consecutive_pindirs(pio, sm, pin, 2, false);
     hw_clear_bits(&pio->ctrl, 1u << sm);
+    g_prev_txend_us = time_us_64();
 }
 
 // ---- Line probe -------------------------------------------------------------------
@@ -559,6 +586,8 @@ void maple_core1_main(void)
         }
         frames_lo++;
         g_maple_frames++;
+        g_rx_frame_us = time_us_64();
+        g_maple_cmd_hist[g_rx_buf[3]]++;    // per-command RX histogram (dumped via CLI)
 
         const uint8_t *f = g_rx_buf;     // [len][src][dst][cmd]
         uint8_t len = f[0], dst = f[2], cmd = f[3];
@@ -581,12 +610,40 @@ void maple_core1_main(void)
                 out.payload = g_devinfo_payload;
                 maple_tx_frame(&tx_ctx, &out);
                 g_maple_devreq_sent++;
+                if (!g_txdump_main_len) {               // one-shot wire capture (core0 prints)
+                    memcpy(g_txdump_main, g_tx_buf, 117);
+                    g_txdump_main_len = 117;
+                }
             } else if (vp) {
+                // Subunit-enumeration timing (sampled BEFORE our reply overwrites txend):
+                // gap  = idle time between our previous TX ending and this probe's parse start
+                //        (KOS batches the probe right behind the main probe in one vblank);
+                // disp = parse-start -> reply-TX-start. KOS 2.x probes the slot ONCE — a lost
+                // or late reply here leaves the VMU invisible to homebrew with no retry.
+                uint64_t t_gap = g_rx_frame_us - g_prev_txend_us;
+                uint64_t t_pre = time_us_64();
                 out.header = VMU_HDR(MAPLE_HDR_DEVICE_STATUS_VMU, vsrc);  // 0x0500011c, src per slot
                 out.payload = vmu_devinfo_body;        // both VMUs share the "Visual Memory" body
                 maple_tx_frame(&tx_ctx, &out);
+                if (!g_txdump_vmu_len) {                // one-shot wire capture (core0 prints)
+                    memcpy(g_txdump_vmu, g_tx_buf, 117);
+                    g_txdump_vmu_len = 117;
+                }
+                static uint8_t sub_dr_logged;
+                if (sub_dr_logged < 12) {
+                    sub_dr_logged++;
+                    printf("[devreq] sub dst=%02x gap=%lldus disp=%lluus txdur=%lluus\n", dst,
+                           (long long)t_gap, (unsigned long long)(t_pre - g_rx_frame_us),
+                           (unsigned long long)(g_prev_txend_us - t_pre));
+                }
             } else if (to_rumble) {
                 maple_tx_frame(&tx_ctx, /*purupuru devinfo @0x100a2994 TODO*/ &out);
+            } else {
+                static uint8_t dr_miss_logged;
+                if (dr_miss_logged < 12) {
+                    dr_miss_logged++;
+                    printf("[devreq-miss] dst=%02x unanswered\n", dst);
+                }
             }
             break;
         case MAPLE_CMD_ALL_STATUS_REQ:
@@ -606,6 +663,14 @@ void maple_core1_main(void)
             } else if (vp) {
                 memcpy(s_allstat, vmu_devinfo_body, 112);
                 memset(s_allstat + 112, 0, 80);
+                // Memcard-emulator ID handshake: openMenu v1.2+ (Virtual Folder Bundle)
+                // reads this ALL_STATUS "free device status" region via vmu_get_allinfo and
+                // memcmp()s the first 16 bytes against its device table ("Pico2Maple USBBT",
+                // "VM2 by Dreamware", ...) before engaging GameID + VMU LCD art. The original
+                // firmware ships the string here; we were zeroing it (bench 2026-12-06).
+                // Slot 1 only — gameid frames are only handled on the primary VMU.
+                if (vsrc == 0x01)
+                    memcpy(s_allstat + 112, "Pico2Maple USBBT", 16);
                 out.header = VMU_HDR(MAPLE_HDR_ALL_STATUS, vsrc); out.payload = s_allstat;
                 maple_tx_frame(&tx_ctx, &out);
             }
@@ -663,6 +728,7 @@ cond_miss:;
                 out.payload = vp + 0x20419;                    // vmu_state_t.media_resp
                 maple_tx_frame(&tx_ctx, &out);
             } else if (vp && func == MAPLE_FUNC_LCD) {
+                g_maple_lcd_minfo++;
                 // func 0x04 + LCD geometry word (48x32 1bpp)  TODO(verify @auStack_33 content)
                 static const uint8_t lcd_minfo[8] = { 0,0,0,0x04, 0x00,0x10,0x1f,0x2f };
                 out.header = VMU_HDR(MAPLE_HDR_DATA_SHORT_VMU, vsrc);   // 0x08000102 (2 words)
@@ -698,6 +764,7 @@ cond_miss:;
                 vmu_block_write(vp, *(const uint32_t *)(f + 8), f + 12, len - 2);
                 goto ack;
             } else if (vp && func == MAPLE_FUNC_LCD) {
+                g_maple_lcd_writes++;
                 vmu_lcd_write(vp, *(const uint32_t *)(f + 8), f + 12, len - 2);
                 vmu_lcd_render_notify((void*)vp);
                 goto ack;
@@ -722,10 +789,25 @@ cond_miss:;
             if (!to_vmu) break;
             if (vmu_gameid_store(vmu_buf, f + 4, len) != 0)
                 goto ack;
-            // ack_then_gid: acknowledge, then switch to the per-game VMU bank if gameid mode is on
-            maple_tx_frame(&tx_ctx, /*ACK 0x07000100*/ &out);
-            { char en = 0;
-              if (settings_read_field(8, &en, true) && en) vmu_load_gameid_bank(vmu_buf, 1); }
+            // ack_then_gid: acknowledge, then switch to the per-game VMU bank if gameid mode
+            // is on. (Bench 2026-12-06: the success path used to transmit `out` with header
+            // still zero — a garbage frame instead of the ACK — so openMenu's GameID
+            // handshake died here and it never engaged our VMU.)
+            out.header = VMU_HDR(0x07000100u, vsrc);
+            out.payload = 0;
+            maple_tx_frame(&tx_ctx, &out);
+            { static uint8_t gid_logged;
+              if (gid_logged < 8) {
+                  gid_logged++;
+                  const uint8_t *g = vmu_buf + 0x202cd;   // vmu_state_t.gameid (12 chars)
+                  printf("[gameid] acked: %.12s\n", (const char *)g);
+              } }
+            // Original gates the bank switch + settings persist on SD mounted (storage==2);
+            // decompile @0x10001c1c case 0x21 (bench 2026-12-06).
+            if (g_storage_status == 2) {
+                char en = 0;
+                if (settings_read_field(8, &en, true) && en) vmu_load_gameid_bank(vmu_buf, 1);
+            }
             break;
         ack:
             out.header = VMU_HDR(0x07000100u, vsrc);   // ACK, src matches the addressed slot
@@ -734,6 +816,19 @@ cond_miss:;
             break;
         default:
             break;
+        }
+
+        // Catch-all trace of ignored frames: anything that fell through the dispatch without
+        // a TX (e.g. a BLOCK_WRITE whose func branch didn't match) is otherwise invisible.
+        // One-shot budget keeps the UART off the reply-latency path.
+        {
+            static uint32_t tx_before; static uint8_t unans_logged;
+            if (g_maple_tx_count == tx_before && unans_logged < 24) {
+                unans_logged++;
+                printf("[rx-unanswered] cmd=%02x dst=%02x len=%u func=%08lx\n",
+                       cmd, dst, len, (unsigned long)func);
+            }
+            tx_before = g_maple_tx_count;
         }
 
         // reset for next frame: clear cmd byte, clear RX FIFO (XOR-alias toggle)

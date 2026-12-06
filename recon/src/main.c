@@ -129,13 +129,30 @@ int main(void)
             if (!gp) gp = bp32_get_gamepad();
             const dc_controller_cond_t *c = &g_dc_controller_cond;
             extern uint8_t g_storage_status;
+            extern uint8_t g_txdump_main[120], g_txdump_vmu[120];
+            extern volatile uint8_t g_txdump_main_len, g_txdump_vmu_len;
+            static bool dumped_main, dumped_vmu;
+            if (!dumped_main && g_txdump_main_len) {
+                dumped_main = true;
+                printf("[txdump] main devinfo:");
+                for (int i = 0; i < g_txdump_main_len; i++) printf(" %02x", g_txdump_main[i]);
+                printf("\n");
+            }
+            if (!dumped_vmu && g_txdump_vmu_len) {
+                dumped_vmu = true;
+                printf("[txdump] vmu devinfo:");
+                for (int i = 0; i < g_txdump_vmu_len; i++) printf(" %02x", g_txdump_vmu[i]);
+                printf("\n");
+            }
+            extern volatile uint32_t g_maple_lcd_minfo, g_maple_lcd_writes;
             printf("[hb] sd=%u usb_pad=%d xpad=%d bt_pad=%d layout=%d | DC rxw=%lu rsync=%lu frames=%lu "
-                   "devreq=%lu/%lu cond=%lu/%lu miss=%06lx%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x\n",
+                   "devreq=%lu/%lu cond=%lu/%lu lcd=%lu/%lu miss=%06lx%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x\n",
                    g_storage_status, usb_pad_connected(), xinput_pad_connected(), bp32_pad_connected(), g_active_layout,
                    (unsigned long)g_maple_rx_words, (unsigned long)g_maple_rx_resync,
                    (unsigned long)g_maple_frames, (unsigned long)g_maple_dev_req,
                    (unsigned long)g_maple_devreq_sent,
                    (unsigned long)g_maple_get_cond, (unsigned long)g_maple_cond_sent,
+                   (unsigned long)g_maple_lcd_minfo, (unsigned long)g_maple_lcd_writes,
                    (unsigned long)g_maple_last_miss,
                    gp ? " [pad active]" : "",
                    (unsigned long)rate, (unsigned long)age_ms,
@@ -165,6 +182,13 @@ int main(void)
                         extern void uni_bt_start_scanning_and_autoconnect_safe(void);
                         uni_bt_start_scanning_and_autoconnect_safe();
                         puts("[cmd] BT scanning/pairing window forced open");
+                    } else if (strcmp(cmd, "P2M_CMDSTATS") == 0) {
+                        extern volatile uint32_t g_maple_cmd_hist[256];
+                        printf("[cmdstats]");
+                        for (int i = 0; i < 256; i++)
+                            if (g_maple_cmd_hist[i])
+                                printf(" %02x:%lu", i, (unsigned long)g_maple_cmd_hist[i]);
+                        printf("\n");
                     } else if (strcmp(cmd, "P2M_VMU_DIR") == 0) {
                         extern uint8_t *g_vmu_image_dbg;
                         extern volatile uint32_t g_maple_blk_writes, g_maple_last_wspec;
