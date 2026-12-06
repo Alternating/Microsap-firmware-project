@@ -28,6 +28,9 @@
 #include "maple.h"
 #include "maple.pio.h"   // generated: maple_tx_program / maple_rx_program
 #include "maple_frames.h"   // decoded Maple response headers
+#include "pulsar_card.h"
+#include "slot2.h"
+#include "bt/pulsar_lcd.h"
 
 // Controller GET_CONDITION reply: DATA_TRANSFER (cmd 8), 3 words (func + 8-byte condition),
 // src AP 0x20 (main peripheral). Verified from the original: header DAT_10001b6c = 0x08002003.
@@ -63,7 +66,8 @@ uint8_t g_subperiph_mask;
 // After an RX resync, hide the subdevice bits from this many main DEVICE_STATUS replies so
 // the console re-probes the VMU slot (KOS 2.x otherwise never retries a lost probe).
 static volatile uint8_t g_subdev_renudge;
-// true when controller slot 2 hosts a second (SD-backed) VMU instead of the rumble pack
+// true when controller slot 2 hosts a second (SD-backed) VMU instead of the rumble pack; when
+// false, slot 2's buffer backs the VMU docked in a Pulsar instead (pulsar_card.c)
 static bool g_dual_vmu;
 // Rewrite a response header's source-AP byte (bits 8..15) to `src` (slot nibble: 0x01 / 0x02).
 #define VMU_HDR(base, src) (((uint32_t)(base) & 0xffff00ffu) | ((uint32_t)(src) << 8))
@@ -90,7 +94,7 @@ extern int  vmu_init_slot2(uint8_t *v);                    // second SD-backed V
 extern void vmu_load_bank(uint8_t *vmu_buf, int bank, int gameid, ...); // 0x10002948
 extern void vmu_load_gameid_bank(uint8_t *vmu_buf, int flags);          // 0x10002aa0
 extern void vmu_bank_cycle(uint8_t *vmu_buf, bool forward, uint32_t t_lo, uint32_t t_hi); // 0x10002ac4
-extern void vmu_flush_dirty(uint8_t *vmu_buf, ...);         // 0x1000278c
+extern int  vmu_flush_dirty(uint8_t *vmu_buf, ...);         // 0x1000278c (1 flushed, 0 clean, -1 queue full)
 extern int  vmu_block_read(void *v, uint32_t addr);         // 0x10002748 (0 = ok)
 extern void vmu_block_write(uint8_t *vmu_buf, uint32_t addr, const void *data, int words); // 0x100028a4
 extern void vmu_lcd_write(uint8_t *vmu_buf, uint32_t addr, const void *data, int words);   // 0x1000290c
@@ -101,6 +105,9 @@ extern void vmu_invalidate(void);                           // 0x10002eb8
 extern void vmu_media_info_build(void *v);                  // 0x10002250
 extern int  vmu_lcd_render_notify(void *v);                 // 0x100028f4
 extern void oled_init(bool rotated);          // 0x10002d64
+extern void oled_draw_bank(unsigned bank);
+extern queue_t g_sd_write_queue;                            // drained on core0
+extern volatile uint32_t g_sd_write_fails;                  // page writes that failed
 extern int  rumble_get_cond(void *a, void *b);              // 0x10007c30
 extern void rumble_set_block(void *a, void *b);             // 0x10007c14 (BLOCK_WRITE func 0x100)
 extern void rumble_start(void *a, void *b);                 // 0x10007b60 (SET_CONDITION func 0x100)
@@ -147,6 +154,94 @@ void maple_storage_hotplug_tick(void)
         vmu_invalidate();
     }
     g_hotplug_deadline = time_us_64() + g_hotplug_interval_us;
+}
+
+// ---- Slot 2: the SD card's VMU or the Pulsar's ----------------------------------
+// One buffer, never both: slot2.h decides where slot 2 heads, this moves it. A switch is an unplug
+// and a replug: slot 2's bit is down from its first step until 300 ms after its last, answered
+// throughout as the bank switch does, so the console sees the card go and drops its cached
+// directory. A switch can end in the pass it began (a drained Pulsar to SD); without the 300 ms no
+// reply would ever carry the bit down. Leaving SD flushes first; leaving the Pulsar drains first,
+// then reloads SD, the one step that stops core1.
+static slot2_backing_t s_slot2;            // what vmu_buf2 holds
+static volatile uint8_t s_slot2_choice;    // SETTINGS_FIELD_SLOT2, posted by core0
+static bool     s_slot2_moving;            // a switch has begun: the bit is down
+static uint64_t s_slot2_back;              // a switch has ended: the bit stays down until then
+static uint64_t s_slot2_lost;              // when the Pulsar holding slot 2 went; 0 while it has not
+static uint32_t s_slot2_fails;             // g_sd_write_fails as the switch began
+
+void maple_request_slot2(uint8_t choice) { s_slot2_choice = choice; }
+
+static void slot2_set_bit(bool on)
+{
+    if (on) g_subperiph_mask |= P2M_SUBPERIPH_RUMBLE;
+    else    g_subperiph_mask &= ~P2M_SUBPERIPH_RUMBLE;
+}
+
+// One step per pass of the protocol loop, so Maple is answered throughout but for the SD read.
+// Returns early while a step cannot finish yet.
+static void slot2_move(uint8_t *vmu_buf, uint8_t *vmu_buf2, bool linked, uint32_t idle_frames)
+{
+    if (!s_slot2_moving) {
+        if (idle_frames < 100) return;   // as the bank switch: never pull a card out mid-save
+        s_slot2_moving = true;
+        s_slot2_fails = g_sd_write_fails;
+        slot2_set_bit(false);
+        printf("[slot2] leaving %s\n", s_slot2 == SLOT2_SD ? "SD" : "the Pulsar");
+    }
+    if (s_slot2 == SLOT2_SD) {
+        // Every dirty page into the write queue, and the queue onto the card. A card pulled while
+        // it held slot 2 is never initialised again (no detect pin): its page fails and is retried
+        // each second for ever, and must not wedge the switch. Three failures since the switch
+        // began count as that, and it goes on without what is unwritten; a transient failure
+        // clears on a retry, and the flush carries on.
+        if (g_sd_write_fails - s_slot2_fails < 3 &&
+            (vmu_flush_dirty(vmu_buf2) != 0 || !queue_is_empty(&g_sd_write_queue)))
+            return;
+        g_dual_vmu = false;
+        s_slot2 = SLOT2_PULSAR;
+        pulsar_card_attach();            // the link pulls it; the bit follows presence
+    } else {
+        // The push drains first. With no link nothing can drain: only the chord gets here then,
+        // since slot2_target holds the slot while the card is owed blocks. A drop gets the same
+        // grace as there, so a reconnect inside it still delivers them; after it they are dropped.
+        if (!pulsar_card_drained()) {
+            if (linked || time_us_64() - s_slot2_lost < SLOT2_GRACE_US) return;
+            puts("[slot2] the Pulsar is gone: blocks owed to its card dropped");
+        }
+        pulsar_card_release();
+        uint64_t t = time_us_64();
+        g_dual_vmu = vmu_init_slot2(vmu_buf2) == 0;  // core1 answers nothing during the read
+        oled_draw_bank(vmu_buf[0x202cc]);            // vmu_state_t.bank: the load drew slot 2's
+        printf("[slot2] SD %s in %lu ms\n", g_dual_vmu ? "loaded" : "failed",
+               (unsigned long)((time_us_64() - t) / 1000));
+        s_slot2 = SLOT2_SD;
+    }
+    s_slot2_moving = false;
+    s_slot2_back = time_us_64() + 300000;   // the bank switch's 300 ms off the bus
+    printf("[slot2] now %s\n", s_slot2 == SLOT2_SD ? "SD" : "the Pulsar");
+}
+
+// Each pass, ahead of the frame: head slot 2 where slot2_target says, then hold its bit to what
+// it holds, so the console sees the card once pulled and loses it when the Pulsar goes. Without
+// SD, slot 2 is the Pulsar's for good, as on main.
+static void slot2_service(uint8_t *vmu_buf, uint8_t *vmu_buf2, uint32_t idle_frames)
+{
+    if (g_storage_status == 2) {
+        bool linked = pulsar_card_linked();
+        uint64_t now = time_us_64();
+        if (linked || s_slot2 != SLOT2_PULSAR) s_slot2_lost = 0;
+        else if (!s_slot2_lost) s_slot2_lost = now;
+        slot2_backing_t want = slot2_target(s_slot2_choice, s_slot2, linked,
+                                            s_slot2_lost ? now - s_slot2_lost : 0,
+                                            !pulsar_card_drained());
+        if (want != s_slot2) slot2_move(vmu_buf, vmu_buf2, linked, idle_frames);
+        else s_slot2_moving = false;     // a switch called off before it moved anything
+    } else s_slot2_moving = false;       // the card failed mid-switch: slot 2 stays where it is
+    // Down from a switch's first step until 300 ms after its last; until a switch begins (it waits
+    // for the bus to go idle), it follows the card as ever.
+    if (!s_slot2_moving && time_us_64() >= s_slot2_back)
+        slot2_set_bit(s_slot2 == SLOT2_SD ? g_dual_vmu : pulsar_card_present());
 }
 
 // ---- RX -----------------------------------------------------------------------
@@ -492,6 +587,14 @@ void maple_core1_main(void)
         g_subperiph_mask |= P2M_SUBPERIPH_RUMBLE; // slot-2 bit set; answered as a VMU below
         puts("[core1] slot 2: SD-backed VMU up (dual VMU; rumble disabled)");
     }
+    // Without the SD card, slot 2's buffer holds the VMU docked in a Pulsar, which the link
+    // fills once one connects. With it, slot 2 boots as SD: no Pulsar is up before Bluetooth,
+    // and slot2_service moves it once one connects, if chosen. Before g_core1_ready: core0
+    // starts Bluetooth only after it.
+    pulsar_card_init(vmu_buf2);
+    s_slot2 = g_storage_status == 2 ? SLOT2_SD : SLOT2_PULSAR;
+    if (s_slot2 == SLOT2_PULSAR) pulsar_card_attach();
+    pulsar_lcd_init();
     usb_announce(/*DAT_10001b80*/ 0);
 
     // Settings load + custom-map load now live on core0 in control_init(); core1 just loads the
@@ -552,17 +655,28 @@ void maple_core1_main(void)
     bool autosave_armed = false;
 
     for (;;) {
-        // (a) pending VMU bank switch (debounced DAT_10001bc4 µs)
+        // (a) pending VMU bank switch, as the original: once the bus has been idle 100 frames,
+        //     take slot 1's VMU off the bus so the console sees the card removed and drops its
+        //     cached directory, wait DAT_1000217c (300 ms), switch, then put the card back.
+        //     The original also saved the bank to the settings blob and restored it at boot;
+        //     this tree restores nothing, so it saves nothing.
         if (g_bank_switch_req == 0) {
             // (b) SD flush tick: after >99 frames idle-ish, flush dirty VMU blocks
             //     (raw: if (*DAT_10001bc0 && frames>99) { vmu_flush_dirty(); hotplug_tick(); })
-        } else if (/* debounce deadline reached */ time_us_64() >= bank_debounce_deadline) {
+        } else if (bank_debounce_deadline == 0) {
+            if (frames_lo > 99) {
+                g_subperiph_mask &= ~P2M_SUBPERIPH_VMU;
+                bank_debounce_deadline = time_us_64() + 300000;
+            }
+        } else if (time_us_64() >= bank_debounce_deadline) {
             vmu_bank_cycle(vmu_buf, g_bank_switch_req == 1, 0, 0);
-            char b; settings_get(settings, 1, &b);
-            settings_set(settings, 8, /* gid flag according to b=='\n' check */ 0);
-            settings_save(settings, 1);
+            bank_debounce_deadline = 0;
             g_bank_switch_req = 0;
+            g_subperiph_mask |= P2M_SUBPERIPH_VMU;
         }
+        // (a2) slot 2's backing, SD or the Pulsar's VMU, and its bit. Here, ahead of the receive,
+        //      so the SD read that ends a switch never delays a reply to a frame already in.
+        slot2_service(vmu_buf, vmu_buf2, frames_lo);
 
         // (c) layout switched? → rebuild controller device-info after a short delay
         extern volatile int16_t g_active_layout, g_devinfo_rebuild;
@@ -592,19 +706,31 @@ void maple_core1_main(void)
         const uint8_t *f = g_rx_buf;     // [len][src][dst][cmd]
         uint8_t len = f[0], dst = f[2], cmd = f[3];
         uint32_t func = *(const uint32_t *)(f + 4);   // first payload word (host order)
+        // Slot 2 answers as what it holds, and only while its bit is up (slot2_service).
+        bool slot2_up  = (dst & 2) && (g_subperiph_mask & P2M_SUBPERIPH_RUMBLE);
+        bool to_pulsar = slot2_up && s_slot2 == SLOT2_PULSAR;
         bool to_vmu    = (dst & 1) && (g_subperiph_mask & P2M_SUBPERIPH_VMU);
-        bool to_vmu2   = (dst & 2) && g_dual_vmu;
-        bool to_rumble = (dst & 2) && !g_dual_vmu && (g_subperiph_mask & P2M_SUBPERIPH_RUMBLE);
+        bool to_vmu2   = slot2_up && s_slot2 == SLOT2_SD;
+        bool to_rumble = (dst & 2) && !g_dual_vmu && !to_pulsar && (g_subperiph_mask & P2M_SUBPERIPH_RUMBLE);
         // Selected VMU instance for this frame (slot 1 internal, or slot 2 SD) + its src-AP
         // nibble for replies. vmu_buf2 is only valid when g_dual_vmu is set.
         uint8_t *vp   = to_vmu ? vmu_buf : (to_vmu2 ? vmu_buf2 : (uint8_t *)0);
         uint8_t  vsrc = (dst & 2) ? 0x02 : 0x01;
         maple_frame_t out = {0};
 
-        switch (cmd) {
+        if (to_pulsar) {
+            if (pulsar_card_handle(f, &out)) {
+                out.header = VMU_HDR(out.header, 0x02);
+                maple_tx_frame(&tx_ctx, &out);
+            }
+            // card traffic defers slot 1's flash flush, as the VMU arms below do
+            if (cmd == MAPLE_CMD_BLOCK_READ || cmd == MAPLE_CMD_GET_LAST_ERROR) frames_lo = 0;
+        } else switch (cmd) {
         case MAPLE_CMD_DEVICE_REQUEST:
             g_maple_dev_req++;
-            if (dst & 0x40) g_maple_port = dst >> 6;   // capture port addressing
+            // capture the port from a main-device request (bit 5, as the original's `<< 0x1a`
+            // test); bit 6 alone missed port A and port C, leaving replies addressed to B or D
+            if (dst & 0x20) g_maple_port = dst >> 6;
             if (!(dst & 3)) {                           // main device
                 out.header = MAPLE_HDR_DEVICE_STATUS_MAIN;   // cmd 5, 28 words (112B devinfo)
                 out.payload = g_devinfo_payload;
@@ -703,6 +829,9 @@ void maple_core1_main(void)
                 static uint8_t vmu_cond[8];
                 memset(vmu_cond, 0, sizeof vmu_cond);
                 vmu_cond[3] = (uint8_t)func;
+                if (func == MAPLE_FUNC_CLOCK)
+                    vmu_cond[4] = 0xff;     // timer buttons are active-low: console reads
+                                            // 0xFF000000, all released (as DreamPicoPort)
                 out.header = VMU_HDR(MAPLE_HDR_DATA_SHORT_VMU, vsrc);   // 0x08000102 (2 words)
                 out.payload = vmu_cond;
                 maple_tx_frame(&tx_ctx, &out);
@@ -767,6 +896,7 @@ cond_miss:;
                 g_maple_lcd_writes++;
                 vmu_lcd_write(vp, *(const uint32_t *)(f + 8), f + 12, len - 2);
                 vmu_lcd_render_notify((void*)vp);
+                if (vp == vmu_buf) pulsar_lcd_frame(vp + 0x20000);  // vmu_state_t.lcd_fb
                 goto ack;
             } else if (to_rumble && func == MAPLE_FUNC_VIBRATION) {
                 rumble_set_block(0, 0);

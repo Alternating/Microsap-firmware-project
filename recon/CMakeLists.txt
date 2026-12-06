@@ -42,6 +42,8 @@ add_executable(pico2maple
     src/control.c
     src/maple/maple.c
     src/maple/vmu.c
+    src/maple/pulsar_card.c
+    src/maple/slot2.c
     src/maple/dc_mapping.c
     src/maple/maple_devices.c
     src/storage/sdcard.c
@@ -50,6 +52,9 @@ add_executable(pico2maple
     src/oled/oled.c
     src/usb/usb_host.c
     src/bt/bp32_platform.c
+    src/bt/pulsar_link.c
+    src/bt/pulsar_lcd.c
+    src/bt/pulsar_screen.c
     src/board.c
     src/assets/p2m_assets.c
     src/assets/bootlogo.c
@@ -62,6 +67,14 @@ add_executable(pico2maple
 )
 
 pico_generate_pio_header(pico2maple ${CMAKE_CURRENT_LIST_DIR}/src/maple.pio)
+
+# tusb_xinput ae4f3a9 declares xinputh_open uint16_t, for TinyUSB's newer driver API; pico-sdk
+# 2.2.0's TinyUSB 0.18 wants bool. The mismatch sits only in the library's usbh_xinput_driver
+# table, which nothing registers (src/usb/xinput.c registers its own bool adapter) and the
+# linker drops. GCC 14 and later make it an error; keep it a warning for this one file. Drop
+# this, and xinput.c's adapter, when pico-sdk's TinyUSB moves to the uint16_t open().
+set_source_files_properties(${TUSB_XINPUT_ROOT}/xinput_host.c PROPERTIES
+    COMPILE_OPTIONS "-Wno-error=incompatible-pointer-types")
 
 target_include_directories(pico2maple PRIVATE
     src
