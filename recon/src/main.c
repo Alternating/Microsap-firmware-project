@@ -118,8 +118,22 @@ int main(void)
             extern uint8_t maple_get_port(void);
             extern bool maple_dual_vmu(void);
             extern void oled_draw_slot(unsigned port, bool dual);
+            extern void oled_bootanim_fullscreen(bool full);
+            extern void oled_draw_storage_icon(bool internal);
             static uint8_t last_slot = 0xfe;
+            static bool was_full = true;
             uint8_t slot = (uint8_t)(maple_get_port() | (maple_dual_vmu() ? 0x80 : 0));
+            // Boot animation mode: full-screen until the console first addresses us, then
+            // windowed so the status column shows. On that transition the full-screen frames
+            // have been painting over the chrome — force every indicator to redraw.
+            bool full = (slot & 0x7f) == 0x7f;
+            oled_bootanim_fullscreen(full);
+            if (was_full && !full) {
+                was_full = false;
+                last_dev = -1;
+                last_slot = 0xfe;
+                oled_draw_storage_icon(false);
+            }
             if (slot != last_slot) { last_slot = slot; oled_draw_slot(slot & 0x7f, slot >> 7); }
         }
 

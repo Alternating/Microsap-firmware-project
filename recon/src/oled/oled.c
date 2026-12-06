@@ -36,9 +36,14 @@ static int      g_oled_dma_ch;      // @*DAT_100022cc-ish
 static volatile bool g_oled_enabled;   // set by core1 at the end of oled_init; read by core0
 
 // Boot-animation state: the loop runs on core0 (oled_bootanim_service) from the end of
-// oled_init until core1's first VMU LCD render clears the flag.
+// oled_init until core1's first VMU LCD render clears the flag. While no console has
+// addressed us the animation runs full-screen (128x64); once one has, it drops into the
+// art area (96 cols) so the status column shows (main.c drives the mode).
 static volatile bool s_bootanim_active;
+static bool s_bootanim_full = true;
 static const uint8_t *volatile s_vmu_lcd_live;   // latest VMU LCD fb, for clobber recovery
+
+void oled_bootanim_fullscreen(bool full) { s_bootanim_full = full; }
 
 // The DMA push's transfer buffer, see tx_start.
 #define TX_CMDS  7
@@ -157,7 +162,7 @@ void oled_init(bool rotated)
 
     // show the animation's first frame immediately; playback then loops on core0
     // (oled_bootanim_service) until the first real VMU LCD write arrives.
-    ssd1306_send(g_mw_bootanim[0], 1024, 0, 0x7F, 0, 7);
+    ssd1306_send(g_mw_bootanim_full[0], 1024, 0, 0x7F, 0, 7);
 
     oled_dma_init();
     s_bootanim_active = true;
@@ -255,11 +260,13 @@ void oled_bootanim_service(void)
     uint64_t now = time_us_64();
     if (now < next_us) return;
     next_us = now + MW_BOOTANIM_FRAME_MS * 1000ull;
-    const uint8_t *fr = g_mw_bootanim[frame];
+    bool full = s_bootanim_full;
+    const uint8_t *fr = (full ? g_mw_bootanim_full : g_mw_bootanim)[frame];
     frame = (frame + 1) % MW_BOOTANIM_FRAMES;
+    unsigned cols = full ? 128 : 96;
     uint16_t *e = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
     for (unsigned p = 0; p < 8; p++)
-        for (unsigned x = 0; x < 96; x++)
+        for (unsigned x = 0; x < cols; x++)
             e[p * 128 + x] = fr[p * 128 + x];
     if (!s_bootanim_active && s_vmu_lcd_live)    // lost the race: restore the real art
         vmu_lcd_upscale(s_vmu_lcd_live);
