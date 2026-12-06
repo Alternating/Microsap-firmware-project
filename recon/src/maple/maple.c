@@ -324,6 +324,12 @@ uint8_t maple_get_port(void)
 {
     return g_maple_dev_req ? g_maple_port : 0xff;
 }
+
+// Whether controller slot 2 currently hosts the second (SD-backed) VMU (OLED unit list).
+bool maple_dual_vmu(void)
+{
+    return g_dual_vmu;
+}
 static uint64_t g_rx_frame_us;          // when the current RX frame's parse began
 static uint64_t g_prev_txend_us;        // when our previous TX finished (bus released)
 // One-shot captures of the exact staged TX bytes (header+payload+xor) for the first

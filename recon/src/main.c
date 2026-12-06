@@ -35,6 +35,7 @@ extern void dc_reset_device_mode(void);               // 0x1000151c
 extern void oled_draw_layout_icon(unsigned layout);   // 0x10003800
 extern void oled_refresh_kick(void);                  // 0x10002eb8
 extern void oled_service(void);                       // core0 owns the OLED push (oled.c)
+extern void oled_bootanim_service(void);              // loop the boot animation until first LCD art
 
 // Shared flags/globals (addresses from the 0x10000308 literal pool).
 extern volatile uint8_t g_core1_ready;   // @*DAT_100005e0 (set by core1 after Maple init)
@@ -94,6 +95,7 @@ int main(void)
         controller_poll();                // 0x100002b0 (reads pads, runs custom+layout mapping)
         rumble_tick();                    // 0x10007c70 (forward DC vibration to USB/BT pad)
         slot2_tick();                     // slot 2's SD-or-Pulsar choice
+        oled_bootanim_service();          // boot animation loop (no-op once real art arrived)
         oled_service();                   // present a frame core1 or the layout toggle kicked
         sd_write_queue_service();         // write one VMU page core1 queued for the SD card
 
@@ -111,13 +113,14 @@ int main(void)
             }
             if (dev != last_dev) { last_dev = dev; oled_draw_device_icon(dev); }
 
-            // Dreamcast port letter (A-D) at the top of the status column once the console
-            // has addressed us (BIOS-style "A-1" naming).
+            // Slot identity at the top of the status column once the console has addressed
+            // us: "SLOT" + port letter (A-D) + active units "(1)" / "(1&2)".
             extern uint8_t maple_get_port(void);
-            extern void oled_draw_port(unsigned port);
-            static uint8_t last_port = 0xfe;
-            uint8_t port = maple_get_port();
-            if (port != last_port) { last_port = port; oled_draw_port(port); }
+            extern bool maple_dual_vmu(void);
+            extern void oled_draw_slot(unsigned port, bool dual);
+            static uint8_t last_slot = 0xfe;
+            uint8_t slot = (uint8_t)(maple_get_port() | (maple_dual_vmu() ? 0x80 : 0));
+            if (slot != last_slot) { last_slot = slot; oled_draw_slot(slot & 0x7f, slot >> 7); }
         }
 
         // heartbeat every ~3s so the log shows the loop is alive + current status

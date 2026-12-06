@@ -12,6 +12,7 @@ void oled_init(bool rotated);                 // from 0x10002d64
 
 void oled_refresh_kick(void);                 // from 0x10002eb8: mark the frame stale (any core)
 void oled_service(void);                      // core0 loop: present it if stale (DMA, no wait)
+void oled_bootanim_service(void);             // core0 loop: boot animation until first LCD art
 
 // Upscale the 48x32 1bpp VMU LCD into the framebuffer region. from 0x10002ef4
 void vmu_lcd_upscale(const uint8_t *lcd_fb);  // from 0x10002ef4

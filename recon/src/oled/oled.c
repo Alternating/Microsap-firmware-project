@@ -35,6 +35,11 @@ static uint8_t *g_oled_fb;          // @*DAT_10002e80 / *DAT_10002ca8
 static int      g_oled_dma_ch;      // @*DAT_100022cc-ish
 static volatile bool g_oled_enabled;   // set by core1 at the end of oled_init; read by core0
 
+// Boot-animation state: the loop runs on core0 (oled_bootanim_service) from the end of
+// oled_init until core1's first VMU LCD render clears the flag.
+static volatile bool s_bootanim_active;
+static const uint8_t *volatile s_vmu_lcd_live;   // latest VMU LCD fb, for clobber recovery
+
 // The DMA push's transfer buffer, see tx_start.
 #define TX_CMDS  7
 #define TX_LEN   (TX_CMDS + 1 + 1024)
@@ -150,14 +155,12 @@ void oled_init(bool rotated)
     }
     sleep_ms(50);
 
-    // play the Midwest Mods boot animation (25 full-screen frames; ~12 ms wire + 30 ms hold
-    // each ≈ 1 s total) — replaces the original "Pico2Maple" static logo
-    for (unsigned f = 0; f < MW_BOOTANIM_FRAMES; f++) {
-        ssd1306_send(g_mw_bootanim[f], 1024, 0, 0x7F, 0, 7);
-        sleep_ms(30);
-    }
+    // show the animation's first frame immediately; playback then loops on core0
+    // (oled_bootanim_service) until the first real VMU LCD write arrives.
+    ssd1306_send(g_mw_bootanim[0], 1024, 0, 0x7F, 0, 7);
 
     oled_dma_init();
+    s_bootanim_active = true;
     g_oled_enabled = true;
 
     // Periodic refresh: alarm pool repeating timer re-arms the DMA (DAT_10002eb0 µs period).
@@ -240,6 +243,29 @@ void oled_service(void)
     tx_start(hw);
 }
 
+// Core0 main loop: loop the boot animation in the art area (cols 0..95, status column
+// untouched) at the GIF's native 100 ms cadence until the first real VMU LCD write. If
+// that write lands on core1 while a frame blit is in flight here, the art is repainted
+// from the live VMU LCD so a one-shot writer (openMenu draws exactly once) is never lost.
+void oled_bootanim_service(void)
+{
+    if (!g_oled_enabled || !s_bootanim_active) return;
+    static uint64_t next_us;
+    static unsigned frame;
+    uint64_t now = time_us_64();
+    if (now < next_us) return;
+    next_us = now + MW_BOOTANIM_FRAME_MS * 1000ull;
+    const uint8_t *fr = g_mw_bootanim[frame];
+    frame = (frame + 1) % MW_BOOTANIM_FRAMES;
+    uint16_t *e = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
+    for (unsigned p = 0; p < 8; p++)
+        for (unsigned x = 0; x < 96; x++)
+            e[p * 128 + x] = fr[p * 128 + x];
+    if (!s_bootanim_active && s_vmu_lcd_live)    // lost the race: restore the real art
+        vmu_lcd_upscale(s_vmu_lcd_live);
+    oled_refresh_kick();
+}
+
 // from 0x10002ef4 — upscale the 48x32 1bpp VMU LCD into the framebuffer's main area.
 // Functional reconstruction: the original is a dense bit-packing loop. The VMU LCD is 48x32,
 // 6 bytes/row (MSB = leftmost pixel). Each VMU pixel becomes a 2x2 block, so the art fills
@@ -251,6 +277,8 @@ void oled_service(void)
 void vmu_lcd_upscale(const uint8_t *lcd_fb)
 {
     if (!g_oled_fb) return;
+    s_bootanim_active = false;       // first real art ends the boot-animation loop
+    s_vmu_lcd_live = lcd_fb;         // remembered so a racing anim frame can be repainted
     uint16_t *fb = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
     for (int row = 0; row < 32; row++) {
         unsigned page = (unsigned)row >> 2;              // 2 dest rows per source row
@@ -288,18 +316,22 @@ void oled_draw_bank(unsigned bank)
     }
 }
 
-// Dreamcast port letter (A-D) at the top of the right column (pages 0/1) — replaces the
-// "VMU" chrome once the console has addressed us, so the display mirrors the BIOS's
-// "A-1" port-slot naming. port: 0..3 = A..D; anything else restores the "VMU" chrome.
-void oled_draw_port(unsigned port)
+// Dreamcast slot identity, top of the right column: "SLOT" (page 0), the port letter A-D
+// (page 1), and the active VMU units "(1)" or "(1&2)" (page 2, page 3 cleared) — mirroring
+// the BIOS's port-slot naming. port 0..3 = A..D; anything else keeps the "VMU" chrome until
+// the console addresses us. (A bank cycle still paints the bank digit over pages 2/3; the
+// unit list returns on the next port/dual-VMU state change.)
+void oled_draw_slot(unsigned port, bool dual)
 {
     if (!g_oled_fb) return;
     static const uint8_t *const letter[4] = {
-        g_icon_port_a, g_icon_port_b, g_icon_port_c, g_icon_port_d,
+        g_txt_port_a, g_txt_port_b, g_txt_port_c, g_txt_port_d,
     };
     if (port < 4) {
-        fb_blit(0xCE,  letter[port],      0x20);
-        fb_blit(0x1CE, letter[port] + 32, 0x20);
+        fb_blit(0xCE,  g_txt_slot,    0x20);
+        fb_blit(0x1CE, letter[port],  0x20);
+        fb_blit(0x2CE, dual ? g_txt_units_12 : g_txt_units_1, 0x20);
+        memset(g_oled_fb + 0x3CE, 0, 0x20 * 2);
     } else {
         fb_blit(0xCE,  g_icon_attach_off_a, 0x20);
         fb_blit(0x1CE, g_icon_attach_off_b, 0x20);
