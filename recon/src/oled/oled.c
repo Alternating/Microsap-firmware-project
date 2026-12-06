@@ -18,6 +18,7 @@
 #include "oled.h"
 #include "../assets/p2m_assets.h"
 #include "../assets/bootlogo.h"
+#include "../assets/mw_bootanim.h"
 
 #define SSD1306_ADDR 0x3C
 #define OLED_I2C     i2c0            // TODO(verify @0x20002b38: i2c instance global)
@@ -47,9 +48,15 @@ static inline void fb_put(unsigned index, uint8_t v)
 
 // Blit a glyph strip of n bytes into the framebuffer at raw byte offset `fb_off`
 // (each source byte becomes one uint16_t entry). Mirrors the icon-painter inner loops.
+// Clamped at the 128-column row end: anything longer would wrap into column 0 of the NEXT
+// page (bench 2026-12-06: the 0x40-entry right-column blits painted garbage down the left
+// side of the bottom half that way).
 static void fb_blit(uint32_t fb_off, const uint8_t *glyph, int n)
 {
     if (!g_oled_fb) return;
+    unsigned idx = (fb_off - FB_DATA_OFF) / 2;
+    int room = 128 - (int)(idx & 127);
+    if (n > room) n = room;
     uint16_t *dst = (uint16_t *)(g_oled_fb + fb_off);
     for (int i = 0; i < n; i++) dst[i] = glyph[i];
 }
@@ -79,9 +86,13 @@ static void oled_dma_init(void)
     // Command prefix bytes the DMA replays before pixel data (col/page window = full screen).
     g_oled_fb[0] = 0x21;            // (DAT_10002cb0) column-address command stream header
     *(uint16_t *)(g_oled_fb + 3) = 0x40;
+    // Hold the boot logo in the art area (status column pre-blanked in the asset) until the
+    // first VMU LCD write overwrites it — the DMA loop would otherwise blank the splash on
+    // its first push.
+    for (unsigned i = 0; i < 1024; i++) fb_put(i, g_mw_hold[i]);
     // Preload the two bank-label glyph strips (static chrome) — see oled_dma_init @0x10002c18.
-    fb_blit(0xCC, g_icon_attach_off_a, 0x20);   // right-column chrome, page 0
-    fb_blit(0x1CC, g_icon_attach_off_b, 0x40);  // page 1
+    fb_blit(0xCE, g_icon_attach_off_a, 0x20);   // right-column chrome, page 0
+    fb_blit(0x1CE, g_icon_attach_off_b, 0x40);  // page 1
 
     g_oled_dma_ch = dma_claim_unused_channel(true);
     dma_channel_config c = dma_channel_get_default_config(g_oled_dma_ch);
@@ -139,8 +150,12 @@ void oled_init(bool rotated)
     }
     sleep_ms(50);
 
-    // draw the boot splash (full-screen 128x64 1bpp) — replaces the original "Pico2Maple" logo
-    ssd1306_send(g_bootlogo, 1024, 0, 0x7F, 0, 7);
+    // play the Midwest Mods boot animation (25 full-screen frames; ~12 ms wire + 30 ms hold
+    // each ≈ 1 s total) — replaces the original "Pico2Maple" static logo
+    for (unsigned f = 0; f < MW_BOOTANIM_FRAMES; f++) {
+        ssd1306_send(g_mw_bootanim[f], 1024, 0, 0x7F, 0, 7);
+        sleep_ms(30);
+    }
 
     oled_dma_init();
     g_oled_enabled = true;
@@ -227,24 +242,25 @@ void oled_service(void)
 
 // from 0x10002ef4 — upscale the 48x32 1bpp VMU LCD into the framebuffer's main area.
 // Functional reconstruction: the original is a dense bit-packing loop. The VMU LCD is 48x32,
-// 6 bytes/row (MSB = leftmost pixel). Here each VMU pixel is written as an SSD1306 page bit.
+// 6 bytes/row (MSB = leftmost pixel). Each VMU pixel becomes a 2x2 block, so the art fills
+// 96x64 — the whole panel height, up to the status column at col 96.
 // The console writes VMU art already turned 180°, because a VMU sits upside down in the
 // controller; the framebuffer here is upright (the panel's own flip is oled_init's), so the
 // frame is read turned back: pixel (row, col) comes from (31 - row, 47 - col). Bench, 2026-10-19:
 // without it the game's art showed upside down.
-// TODO(verify @0x10002ef4): exact scale factor and target offset against hardware.
 void vmu_lcd_upscale(const uint8_t *lcd_fb)
 {
     if (!g_oled_fb) return;
+    uint16_t *fb = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
     for (int row = 0; row < 32; row++) {
+        unsigned page = (unsigned)row >> 2;              // 2 dest rows per source row
+        uint16_t mask = (uint16_t)(3u << ((row & 3) * 2));
         for (int col = 0; col < 48; col++) {
             int sr = 31 - row, sc = 47 - col;
             int bit = (lcd_fb[sr * 6 + (sc >> 3)] >> (7 - (sc & 7))) & 1;
-            unsigned page = (unsigned)row >> 3;          // 32 rows -> 4 pages
-            unsigned x = (unsigned)col;
-            uint16_t *e = &((uint16_t *)(g_oled_fb + FB_DATA_OFF))[page * 128 + x];
-            if (bit) *e |= (uint16_t)(1u << (row & 7));
-            else     *e &= (uint16_t)~(1u << (row & 7));
+            uint16_t *e = &fb[page * 128 + col * 2];
+            if (bit) { e[0] |= mask;            e[1] |= mask; }
+            else     { e[0] &= (uint16_t)~mask; e[1] &= (uint16_t)~mask; }
         }
     }
 }
@@ -256,8 +272,8 @@ void oled_draw_bank(unsigned bank)
 {
     if (!g_oled_fb) return;
     switch (bank) {
-    case 0:  fb_blit(0x2CC, g_glyph_bank1_a, 0x20); fb_blit(0x3CC, g_glyph_bank1_b, 0x40); break;
-    case 1:  fb_blit(0x2CC, g_glyph_bank0_a, 0x20); fb_blit(0x3CC, g_glyph_bank0_b, 0x40); break;
+    case 0:  fb_blit(0x2CE, g_glyph_bank1_a, 0x20); fb_blit(0x3CE, g_glyph_bank1_b, 0x40); break;
+    case 1:  fb_blit(0x2CE, g_glyph_bank0_a, 0x20); fb_blit(0x3CE, g_glyph_bank0_b, 0x40); break;
     default: {
         // banks 2..10: 0x40-byte digit glyph split into two 0x20 strips on pages 2 and 3
         static const uint8_t *const digit[11] = {
@@ -265,31 +281,32 @@ void oled_draw_bank(unsigned bank)
             g_glyph_bank6, g_glyph_bank7, g_glyph_bank8, g_glyph_bank9, g_glyph_bank10_gid,
         };
         if (bank > 10 || !digit[bank]) return;
-        fb_blit(0x2CC, digit[bank], 0x20);
-        fb_blit(0x3CC, digit[bank] + 0x20, 0x20);
+        fb_blit(0x2CE, digit[bank], 0x20);
+        fb_blit(0x3CE, digit[bank] + 0x20, 0x20);
         break;
     }
     }
 }
 
-// from 0x100033b8 — SD dirty/flush indicator (two 0x20 strips at pages 6/7, right column).
-void oled_draw_sd_icon(bool dirty)
-{
-    if (!g_oled_fb) return;
-    if (dirty) {
-        fb_blit(0x6CE, g_icon_sd_state, 0x20);
-        fb_blit(0x7CE, g_icon_sd_state, 0x20);   // TODO(verify @0x100033b8: second strip source)
-    } else {
-        memset(g_oled_fb + 0x6CE, 0, 0x20 * 2);
-        memset(g_oled_fb + 0x7CE, 0, 0x20 * 2);
-    }
-}
-
-// from 0x10003544 — storage medium icon (internal flash vs SD).
+// Storage-medium label, pages 6/7 of the right column (replaces the original's garbled
+// SD-dirty + medium icons — this firmware uses internal flash AND SD at once, so a text
+// label is clearer): "INT" alone, or "INT" over "SD" when the card is mounted.
 void oled_draw_storage_icon(bool internal)
 {
+    (void)internal;                      // medium is a global property now, not per-VMU
     if (!g_oled_fb) return;
-    fb_blit(0x6F6, internal ? g_icon_storage_int : g_icon_storage_sd, 0x20);
+    extern uint8_t g_storage_status;     // 1 = no SD, 2 = SD mounted
+    const uint8_t *g = (g_storage_status == 2) ? g_icon_stor_intsd : g_icon_stor_int;
+    fb_blit(0x6CE, g,      0x20);
+    fb_blit(0x7CE, g + 32, 0x20);
+}
+
+// from 0x100033b8 — was the SD dirty/flush indicator in the same slot; now just repaints
+// the storage label (the dirty blink used unverified glyphs that rendered as garbage).
+void oled_draw_sd_icon(bool dirty)
+{
+    (void)dirty;
+    oled_draw_storage_icon(false);
 }
 
 // from 0x10003800 — active-layout icon (pages 4/5). layout: 1 std, 2 twin-stick, 3 alt, 4 racing.
@@ -303,8 +320,8 @@ void oled_draw_layout_icon(unsigned layout)
     case 4:  a = g_icon_layout_racing_a; b = g_icon_layout_racing_b; break;
     default: a = g_icon_layout_alt;      b = NULL;                   break;
     }
-    fb_blit(0x4CC, a, 0x20);
-    if (b) fb_blit(0x5CC, b, 0x40);
+    fb_blit(0x4CE, a, 0x20);
+    if (b) fb_blit(0x5CE, b, 0x40);
 }
 
 // from 0x10003938 — device-attached indicator (pages 0/1).
@@ -312,10 +329,10 @@ void oled_draw_attached_icon(bool attached)
 {
     if (!g_oled_fb) return;
     if (attached) {
-        fb_blit(0xCC, g_icon_attach_on_a, 0x20);
+        fb_blit(0xCE, g_icon_attach_on_a, 0x20);
     } else {
-        fb_blit(0xCC, g_icon_attach_off_a, 0x20);
-        fb_blit(0x1CC, g_icon_attach_off_b, 0x40);
+        fb_blit(0xCE, g_icon_attach_off_a, 0x20);
+        fb_blit(0x1CE, g_icon_attach_off_b, 0x40);
     }
 }
 
@@ -325,8 +342,8 @@ void oled_draw_attached_icon(bool attached)
 // the slot the dormant layout icon targeted (its only caller is dead code: main's mode-button
 // branch, disabled on the floating pin). Called from core0 only, so it never races core1's
 // VMU-art/bank/storage writes. Each icon is 32B page0 + 32B page1.
-#define DEVICON_P0_OFF 0x4CC    // page4 col95:  FB_DATA_OFF + 2*(4*128 + 95)
-#define DEVICON_P1_OFF 0x5CC    // page5 col95:  FB_DATA_OFF + 2*(5*128 + 95)
+#define DEVICON_P0_OFF 0x4CE    // page4 col96:  FB_DATA_OFF + 2*(4*128 + 96)
+#define DEVICON_P1_OFF 0x5CE    // page5 col96:  FB_DATA_OFF + 2*(5*128 + 96)
 void oled_draw_device_icon(int type)
 {
     if (!g_oled_fb) return;

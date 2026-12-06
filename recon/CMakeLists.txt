@@ -53,6 +53,7 @@ add_executable(pico2maple
     src/board.c
     src/assets/p2m_assets.c
     src/assets/bootlogo.c
+    src/assets/mw_bootanim.c
     src/hw_config.c
     src/bt/bt_main.c
     src/usb/xinput.c

@@ -37,6 +37,8 @@ extern const uint8_t g_icon_dev_bt[64];     // Bluetooth pad — text "BT"
 extern const uint8_t g_icon_dev_pad[64];    // USB/wired gamepad
 extern const uint8_t g_icon_dev_kbd[64];    // keyboard
 extern const uint8_t g_icon_dev_mouse[64];  // mouse
+extern const uint8_t g_icon_stor_int[64];   // "INT" storage label
+extern const uint8_t g_icon_stor_intsd[64]; // "INT"/"SD" storage label
 
 extern const char g_cfg_sample_text[];  // embedded sample cfg (@0x100a16f4)
 
