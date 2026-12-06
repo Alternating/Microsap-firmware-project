@@ -37,8 +37,9 @@ extern const uint8_t g_icon_dev_bt[64];     // Bluetooth pad — text "BT"
 extern const uint8_t g_icon_dev_pad[64];    // USB/wired gamepad
 extern const uint8_t g_icon_dev_kbd[64];    // keyboard
 extern const uint8_t g_icon_dev_mouse[64];  // mouse
-extern const uint8_t g_icon_stor_int[64];   // "INT" storage label
-extern const uint8_t g_icon_stor_intsd[64]; // "INT"/"SD" storage label
+extern const uint8_t g_txt_stor_int[32];    // "INT" storage line
+extern const uint8_t g_txt_stor_intsd[32];  // "INT SD" storage line
+extern const uint8_t g_txt_fw[32];          // "FW 1.00" version line
 extern const uint8_t g_txt_slot[32];        // "SLOT" header strip
 extern const uint8_t g_txt_port_a[32], g_txt_port_b[32], g_txt_port_c[32], g_txt_port_d[32];
 extern const uint8_t g_txt_units_1[32], g_txt_units_12[32];  // "(1)" / "(1&2)"

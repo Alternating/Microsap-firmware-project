@@ -346,17 +346,16 @@ void oled_draw_slot(unsigned port, bool dual)
     oled_refresh_kick();
 }
 
-// Storage-medium label, pages 6/7 of the right column (replaces the original's garbled
-// SD-dirty + medium icons — this firmware uses internal flash AND SD at once, so a text
-// label is clearer): "INT" alone, or "INT" over "SD" when the card is mounted.
+// Storage-medium label (page 6 of the right column: "INT" alone, or "INT SD" when the
+// card is mounted — this firmware uses internal flash AND SD at once) and the firmware
+// version in the bottom-right corner (page 7, "FW 1.00").
 void oled_draw_storage_icon(bool internal)
 {
     (void)internal;                      // medium is a global property now, not per-VMU
     if (!g_oled_fb) return;
     extern uint8_t g_storage_status;     // 1 = no SD, 2 = SD mounted
-    const uint8_t *g = (g_storage_status == 2) ? g_icon_stor_intsd : g_icon_stor_int;
-    fb_blit(0x6CE, g,      0x20);
-    fb_blit(0x7CE, g + 32, 0x20);
+    fb_blit(0x6CE, (g_storage_status == 2) ? g_txt_stor_intsd : g_txt_stor_int, 0x20);
+    fb_blit(0x7CE, g_txt_fw, 0x20);
 }
 
 // from 0x100033b8 — was the SD dirty/flush indicator in the same slot; now just repaints

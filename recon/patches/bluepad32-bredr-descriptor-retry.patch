@@ -1,0 +1,29 @@
+diff --git a/src/components/bluepad32/bt/uni_bt_sdp.c b/src/components/bluepad32/bt/uni_bt_sdp.c
+index aba5941..3674155 100644
+--- a/src/components/bluepad32/bt/uni_bt_sdp.c
++++ b/src/components/bluepad32/bt/uni_bt_sdp.c
+@@ -302,9 +302,23 @@ void uni_handle_sdp_hid_query_result(uint8_t packet_type, uint16_t channel, uint
+             }
+             break;
+         }
+-        case SDP_EVENT_QUERY_COMPLETE:
++        case SDP_EVENT_QUERY_COMPLETE: {
++            // Pico2Maple local patch (BR/EDR descriptor reliability): an interference-dropped
++            // or empty HID-descriptor query used to be accepted silently, leaving a dual-mode
++            // pad connected with a crippled generic mapping (X/Y + shoulders dead) until a
++            // manual reconnect. Retry the query a few times before giving up.
++            static int hid_query_retries;
++            if (sdp_device->hid_descriptor_len == 0 &&
++                uni_hid_device_does_require_hid_descriptor(sdp_device) && hid_query_retries < 3) {
++                hid_query_retries++;
++                logi("HID descriptor empty after SDP query, retrying (%d/3)\n", hid_query_retries);
++                uni_bt_sdp_query_start_hid_descriptor(sdp_device);
++                break;
++            }
++            hid_query_retries = 0;
+             uni_bt_sdp_query_end(sdp_device);
+             break;
++        }
+         default:
+             break;
+     }
