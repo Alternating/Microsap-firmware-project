@@ -147,7 +147,9 @@ static pl_link_t *link_for_handle(hci_con_handle_t con)
 // At HID setup a Pulsar in its Xbox profile cannot be told from an Xbox pad; its service can.
 static void request_fast_interval(hci_con_handle_t con)
 {
-    gap_request_connection_parameter_update(con, 6, 12, 0, 200);
+    // Central-side direct update (gap_request_connection_parameter_update is the
+    // peripheral-side API and has no effect from us; bench 2026-12-06).
+    gap_update_connection_parameters(con, 6, 12, 0, 200);
 }
 
 static void fail(pl_link_t *l, const char *where, uint8_t code)
@@ -726,7 +728,11 @@ static void request_next_query(pl_link_t *l)
 
 void pulsar_link_attach(uni_hid_device_t *d)
 {
-    if (d->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE) return;
+    // conn.protocol is only set on the advertising-discovery path; on this bluepad32
+    // revision it reads as non-BLE at ready time (bench 2026-12-06: attach never ran, so
+    // the fast-interval request was never sent - felt as input lag). hids_cid is BLE-only
+    // and reliably set once the HID service is up, so accept either signal.
+    if (d->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE && !d->hids_cid) return;
     if (link_for_handle(d->conn.handle)) {
         printf("[pulsar] 0x%04x already attached\n", d->conn.handle);
         return;
@@ -752,7 +758,7 @@ void pulsar_link_attach(uni_hid_device_t *d)
 // and before BTstack's own gatt_client disconnect handling frees the context.
 void pulsar_link_detach(uni_hid_device_t *d)
 {
-    if (d->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE) return;
+    if (d->conn.protocol != UNI_BT_CONN_PROTOCOL_BLE && !d->hids_cid) return;
     pl_link_t *l = link_for_handle(d->conn.handle);
     if (!l) return;
     if (l->listening) gatt_client_stop_listening_for_characteristic_value_updates(&l->listener);

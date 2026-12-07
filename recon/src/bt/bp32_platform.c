@@ -102,7 +102,10 @@ static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
     printf("[bt] ready: %s vid=%04x pid=%04x ctype=%d transport=%s desc_len=%d\n",
            d->name, d->vendor_id, d->product_id, (int)d->controller_type,
            d->hids_cid ? "BLE" : "BR/EDR", (int)d->hid_descriptor_len);
-    pulsar_link_attach(d);    // BLE only; discovery decides whether it is a Pulsar
+    // BENCH 2026-12-06: Pulsar GATT discovery temporarily disabled for the latency hunt —
+    // its service query times out after 30 s on Xbox BLE pads (ATT 0x7f) and a pending GATT
+    // transaction can throttle HID notifications. Re-enable once discovery is made fast-fail.
+    // pulsar_link_attach(d);
     return UNI_ERROR_SUCCESS;
 }
 

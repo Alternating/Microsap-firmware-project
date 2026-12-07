@@ -1,8 +1,8 @@
 diff --git a/src/components/bluepad32/bt/uni_bt_le.c b/src/components/bluepad32/bt/uni_bt_le.c
-index 131f429..48d7a64 100644
+index 131f429..ad36c36 100644
 --- a/src/components/bluepad32/bt/uni_bt_le.c
 +++ b/src/components/bluepad32/bt/uni_bt_le.c
-@@ -316,10 +316,22 @@ static void uni_hids_client_packet_handler(uint8_t packet_type, uint16_t channel
+@@ -316,10 +316,36 @@ static void uni_hids_client_packet_handler(uint8_t packet_type, uint16_t channel
                          logi("Client notifications enabled for for hids_cid=%d\n", hids_cid);
  #endif
  
@@ -22,6 +22,57 @@ index 131f429..48d7a64 100644
                      uni_hid_device_connect(device);
                      uni_hid_device_set_ready(device);
  
++                    // Pico2Maple local patch: request a fast BLE connection interval for low
++                    // input latency. Cheap BLE gamepads negotiate a slow interval (observed
++                    // ~75ms -> ~13 reports/s, a felt delay). Ask for 7.5-15ms, slave latency 0,
++                    // 2s supervision timeout. The peripheral may accept or ignore the request.
++                    // We are the central: set the parameters directly (a connection update
++                    // PDU), rather than gap_request_connection_parameter_update(), which is
++                    // the peripheral-side ask-the-central API and does nothing useful here
++                    // (bench 2026-12-06: Xbox BLE stayed at ~40 ms, no update event ever).
++                    if (device->conn.handle != HCI_CON_HANDLE_INVALID) {
++                        uint8_t st = gap_update_connection_parameters(device->conn.handle, 6, 12, 0, 200);
++                        printf("[ble] param update sent: handle 0x%04x status 0x%02x\n",
++                               device->conn.handle, st);
++                    }
++
                      resume_scanning_hint();
                      break;
                  default:
+@@ -766,6 +792,36 @@ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
+     ARG_UNUSED(size);
+ 
+     subevent = hci_event_le_meta_get_subevent_code(packet);
++    // Pico2Maple local patch (latency diagnosis): log the negotiated connection interval on
++    // every LE connection update, and on connect, so a slow link is visible on the console.
++    if (subevent == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE) {
++        printf("[ble] conn update: handle 0x%04x interval %u*1.25ms latency %u timeout %u status 0x%02x\n",
++             hci_subevent_le_connection_update_complete_get_connection_handle(packet),
++             hci_subevent_le_connection_update_complete_get_conn_interval(packet),
++             hci_subevent_le_connection_update_complete_get_conn_latency(packet),
++             hci_subevent_le_connection_update_complete_get_supervision_timeout(packet),
++             hci_subevent_le_connection_update_complete_get_status(packet));
++    } else if (subevent == HCI_SUBEVENT_LE_CONNECTION_COMPLETE ||
++               subevent == HCI_SUBEVENT_LE_ENHANCED_CONNECTION_COMPLETE_V1) {
++        hci_con_handle_t ch;
++        uint16_t iv, lat;
++        if (subevent == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
++            ch  = hci_subevent_le_connection_complete_get_connection_handle(packet);
++            iv  = hci_subevent_le_connection_complete_get_conn_interval(packet);
++            lat = hci_subevent_le_connection_complete_get_conn_latency(packet);
++        } else {
++            ch  = hci_subevent_le_enhanced_connection_complete_v1_get_connection_handle(packet);
++            iv  = hci_subevent_le_enhanced_connection_complete_v1_get_conn_interval(packet);
++            lat = hci_subevent_le_enhanced_connection_complete_v1_get_conn_latency(packet);
++        }
++        // Pico2Maple local patch: as the central, pin a fast connection interval the moment
++        // the link exists — device->conn.handle is not yet valid in the HID-service path, so
++        // the update there never fired (bench 2026-12-06: interval was whatever the pad chose;
++        // ~40 ms felt as burst lag under combined inputs).
++        uint8_t st = gap_update_connection_parameters(ch, 6, 12, 0, 200);
++        printf("[ble] connected: handle 0x%04x interval %u*1.25ms latency %u; param update -> 0x%02x\n",
++               ch, iv, lat, st);
++    }
+ 
+     switch (subevent) {
+         case HCI_SUBEVENT_LE_CONNECTION_COMPLETE:
