@@ -153,4 +153,11 @@ pico_enable_stdio_usb(pico2maple 0)
 # Brand + version the output artifacts: midwestmods-2350-v<FW_VERSION>.{uf2,elf,bin}
 set_target_properties(pico2maple PROPERTIES OUTPUT_NAME "midwestmods-2350-v${FW_VERSION}")
 
+
+# Touch main.c every build so its __DATE__/__TIME__ boot stamp is always current —
+# the stamp is how we verify on the bench that a flash actually took.
+add_custom_target(p2m_build_stamp ALL
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_LIST_DIR}/src/main.c)
+add_dependencies(pico2maple p2m_build_stamp)
+
 pico_add_extra_outputs(pico2maple)   # produces midwestmods-2350-v<FW_VERSION>.uf2

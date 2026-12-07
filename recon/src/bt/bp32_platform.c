@@ -4,6 +4,7 @@
 // controller support. Mirrors the original platform callbacks (p2m_bp32_*, 0x100082dc..0x10008b68).
 #include <string.h>
 #include "uni.h"
+#include "hci.h"
 #include "pico/time.h"   // time_us_64: undeclared, it was assumed to return int and truncated
 #include "bp32_platform.h"
 #include "pulsar_link.h"
@@ -91,11 +92,19 @@ static void p2m_on_device_disconnected(uni_hid_device_t *d)
 {
     pulsar_link_detach(d);
     if (d == s_active) { s_active = NULL; s_connected = false; gp_neutral(&s_gamepad); }
+    uni_bt_enable_new_connections_unsafe(true);   // resume scanning for reconnects
+    printf("[bt] pad disconnected, scanning resumed\n");
 }
 
 static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
 {
     s_active = d; s_connected = true;
+    // Stop scanning while a pad is connected: the radio otherwise runs discovery nonstop
+    // alongside the game traffic (hundreds of advertising reports/min), contending with the
+    // connection on the shared CYW43 radio - suspected cause of spontaneous mid-game drops.
+    // Re-enabled on disconnect below.
+    uni_bt_enable_new_connections_unsafe(false);
+    printf("[bt] scanning paused while pad connected\n");
     // BR/EDR lazy-descriptor diagnostic: the intermittent "X/Y and shoulders dead until
     // reconnect" on dual-mode pads is suspected to be a pad going ready without its HID
     // descriptor on the classic path. desc_len=0 here on a bad connection is the proof.
@@ -113,10 +122,37 @@ static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
 volatile uint32_t g_bp32_reports;
 volatile uint64_t g_bp32_last_report_us;
 
+// Fast-interval watchdog, driven from the report callback (guaranteed execution in BT
+// context; btstack's LE-meta/GAP connection events never reach app handlers on this stack,
+// so event-based pinning was invisible). Once a second: read the live connection interval
+// and re-pin 7.5-15 ms if a resume/renegotiation dragged it slower.
+static void iv_watchdog(uni_hid_device_t *d)
+{
+    (void)d;    // device-struct handles proved stale; walk btstack's own connection list
+    static uint64_t next_us;
+    uint64_t now = time_us_64();
+    if (now < next_us) return;
+    next_us = now + 1000000;
+    btstack_linked_list_iterator_t it;
+    hci_connections_get_iterator(&it);
+    while (btstack_linked_list_iterator_has_next(&it)) {
+        hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
+        uint16_t iv = gap_le_connection_interval(c->con_handle);
+        if (iv == 0) continue;                      // not an LE connection
+        static uint16_t last_iv;
+        if (iv != last_iv) { last_iv = iv; printf("[ble] interval now %u*1.25ms (handle 0x%04x)\n", iv, c->con_handle); }
+        if (iv > 12) {
+            uint8_t st = gap_update_connection_parameters(c->con_handle, 6, 12, 0, 200);
+            printf("[ble] re-pin fast interval -> 0x%02x\n", st);
+        }
+    }
+}
+
 static void p2m_on_controller_data(uni_hid_device_t *d, uni_controller_t *ctl)
 {
     g_bp32_reports++;
     g_bp32_last_report_us = time_us_64();
+    if (d->hids_cid) iv_watchdog(d);     // BLE pads only
     // diagnostic: dump the raw uni button word on change (short token survives a lossy UART)
     {
         static uint32_t last_b = 0xffffffff;

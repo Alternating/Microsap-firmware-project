@@ -1,5 +1,22 @@
+diff --git a/src/components/bluepad32/bt/uni_bt.c b/src/components/bluepad32/bt/uni_bt.c
+index 39010cc..addc313 100644
+--- a/src/components/bluepad32/bt/uni_bt.c
++++ b/src/components/bluepad32/bt/uni_bt.c
+@@ -349,6 +349,12 @@ void uni_bt_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packe
+                     if (IS_ENABLED(UNI_ENABLE_BLE))
+                         uni_bt_le_on_hci_event_le_meta(packet, size);
+                     break;
++                case HCI_EVENT_META_GAP:
++                    // Pico2Maple local patch: this btstack delivers LE connection completes as
++                    // GAP meta events (raw LE_META 0x01/0x0a never reach app handlers).
++                    if (IS_ENABLED(UNI_ENABLE_BLE))
++                        uni_bt_le_on_gap_meta(packet, size);
++                    break;
+                 case HCI_EVENT_ENCRYPTION_CHANGE:
+                     if (IS_ENABLED(UNI_ENABLE_BLE))
+                         uni_bt_le_on_hci_event_encryption_change(packet, size);
 diff --git a/src/components/bluepad32/bt/uni_bt_le.c b/src/components/bluepad32/bt/uni_bt_le.c
-index 131f429..ad36c36 100644
+index 131f429..e62f747 100644
 --- a/src/components/bluepad32/bt/uni_bt_le.c
 +++ b/src/components/bluepad32/bt/uni_bt_le.c
 @@ -316,10 +316,36 @@ static void uni_hids_client_packet_handler(uint8_t packet_type, uint16_t channel
@@ -39,19 +56,80 @@ index 131f429..ad36c36 100644
                      resume_scanning_hint();
                      break;
                  default:
-@@ -766,6 +792,36 @@ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
+@@ -756,6 +782,47 @@ static void uni_sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t
+     }
+ }
+ 
++
++// --- Pico2Maple local patch: fast-interval pin + watchdog --------------------------------
++// Pads that resume a dropped link renegotiate a slow connection interval (felt as burst
++// input lag until a full power-off reconnect). The connection handle is only reliably
++// available from the GAP meta connection event on this btstack, and downgrade events are
++// not observable from app handlers - so pin the interval at connect and keep a 1 s
++// watchdog that re-pins whenever gap_le_connection_interval() reads above the target.
++static btstack_timer_source_t p2m_iv_timer;
++static hci_con_handle_t p2m_iv_handle = HCI_CON_HANDLE_INVALID;
++
++static void p2m_iv_watchdog(btstack_timer_source_t* ts) {
++    if (p2m_iv_handle != HCI_CON_HANDLE_INVALID) {
++        uint16_t iv = gap_le_connection_interval(p2m_iv_handle);
++        if (iv == 0) {                              // connection gone
++            p2m_iv_handle = HCI_CON_HANDLE_INVALID;
++            return;                                 // stop rearming
++        }
++        if (iv > 12) {
++            uint8_t st = gap_update_connection_parameters(p2m_iv_handle, 6, 12, 0, 200);
++            printf("[ble] interval %u*1.25ms too slow, re-pin -> 0x%02x\n", iv, st);
++        }
++        btstack_run_loop_set_timer(ts, 1000);
++        btstack_run_loop_add_timer(ts);
++    }
++}
++
++void uni_bt_le_on_gap_meta(const uint8_t* packet, uint16_t size) {
++    ARG_UNUSED(size);
++    if (hci_event_gap_meta_get_subevent_code(packet) != GAP_SUBEVENT_LE_CONNECTION_COMPLETE)
++        return;
++    hci_con_handle_t ch = gap_subevent_le_connection_complete_get_connection_handle(packet);
++    uint16_t iv = gap_subevent_le_connection_complete_get_conn_interval(packet);
++    uint8_t st = gap_update_connection_parameters(ch, 6, 12, 0, 200);
++    printf("[ble] connected: handle 0x%04x interval %u*1.25ms; pin -> 0x%02x\n", ch, iv, st);
++    p2m_iv_handle = ch;
++    btstack_run_loop_remove_timer(&p2m_iv_timer);
++    btstack_run_loop_set_timer_handler(&p2m_iv_timer, p2m_iv_watchdog);
++    btstack_run_loop_set_timer(&p2m_iv_timer, 1000);
++    btstack_run_loop_add_timer(&p2m_iv_timer);
++}
++
+ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
+     uni_hid_device_t* device;
+     hci_con_handle_t con_handle;
+@@ -766,6 +833,49 @@ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
      ARG_UNUSED(size);
  
      subevent = hci_event_le_meta_get_subevent_code(packet);
 +    // Pico2Maple local patch (latency diagnosis): log the negotiated connection interval on
 +    // every LE connection update, and on connect, so a slow link is visible on the console.
 +    if (subevent == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE) {
++        hci_con_handle_t uch = hci_subevent_le_connection_update_complete_get_connection_handle(packet);
++        uint16_t uiv = hci_subevent_le_connection_update_complete_get_conn_interval(packet);
 +        printf("[ble] conn update: handle 0x%04x interval %u*1.25ms latency %u timeout %u status 0x%02x\n",
-+             hci_subevent_le_connection_update_complete_get_connection_handle(packet),
-+             hci_subevent_le_connection_update_complete_get_conn_interval(packet),
++             uch, uiv,
 +             hci_subevent_le_connection_update_complete_get_conn_latency(packet),
 +             hci_subevent_le_connection_update_complete_get_supervision_timeout(packet),
 +             hci_subevent_le_connection_update_complete_get_status(packet));
++        // Pico2Maple local patch: pads that resume a dropped link re-negotiate a slow
++        // interval after our connection-time pin (felt as returning lag until a full
++        // power-off reconnect). If an update lands slower than requested, re-pin —
++        // bounded per connection to avoid a negotiation ping-pong.
++        static hci_con_handle_t repin_handle = HCI_CON_HANDLE_INVALID;
++        static int repin_count;
++        if (uch != repin_handle) { repin_handle = uch; repin_count = 0; }
++        if (uiv > 12 && repin_count < 3) {
++            repin_count++;
++            uint8_t st = gap_update_connection_parameters(uch, 6, 12, 0, 200);
++            printf("[ble] interval degraded, re-pin %d/3 -> 0x%02x\n", repin_count, st);
++        }
 +    } else if (subevent == HCI_SUBEVENT_LE_CONNECTION_COMPLETE ||
 +               subevent == HCI_SUBEVENT_LE_ENHANCED_CONNECTION_COMPLETE_V1) {
 +        hci_con_handle_t ch;
@@ -76,3 +154,15 @@ index 131f429..ad36c36 100644
  
      switch (subevent) {
          case HCI_SUBEVENT_LE_CONNECTION_COMPLETE:
+diff --git a/src/components/bluepad32/include/bt/uni_bt_le.h b/src/components/bluepad32/include/bt/uni_bt_le.h
+index 6bf295a..c724d1f 100644
+--- a/src/components/bluepad32/include/bt/uni_bt_le.h
++++ b/src/components/bluepad32/include/bt/uni_bt_le.h
+@@ -23,6 +23,7 @@ extern "C" {
+  * @param packet Pointer to the raw packet.
+  * @param size Size of the packet.
+  */
++void uni_bt_le_on_gap_meta(const uint8_t* packet, uint16_t size);
+ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size);
+ 
+ /**

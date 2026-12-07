@@ -48,6 +48,7 @@ int main(void)
     stdio_init_all();                     // 0x1000d844 (UART0 on GPIO0/1 @115200)
     sleep_ms(300);                        // let a serial terminal attach before the first prints
     puts("\n=== Starting pico2maple (Midwest Mods) ===");
+    puts("[boot] build " __DATE__ " " __TIME__);
 
     p2m_board_init();                     // 0x10008140: GPIO15 layout sense
     printf("[boot] pin layout: %s  (Maple base GPIO%u)\n",
