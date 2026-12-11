@@ -286,16 +286,17 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                 // stays invisible forever. Hide the VMU bit from the next few main-device
                 // replies, then restore it: the mask change makes KOS re-probe the slot.
                 g_subdev_renudge = 3;
-                // one-shot diagnostic: dump the first rejected words so we can see what the
-                // console's start pattern looks like through our decoder
+                // re-arming diagnostic: keep the last 24 rejected words in a ring and dump
+                // them at the 24th resync and then every 4096th, so resync storms deep into
+                // a session (KOS homebrew) still yield samples, not just the boot-time ones.
                 static uint32_t rej[24];
-                if (g_maple_rx_resync <= 24) {
-                    rej[g_maple_rx_resync - 1] = w;
-                    if (g_maple_rx_resync == 24) {
-                        printf("[rxdump] first 24 rejected words:");
-                        for (int i = 0; i < 24; i++) printf(" %02x", (unsigned)(rej[i] & 0xff));
-                        printf("\n");
-                    }
+                rej[(g_maple_rx_resync - 1) % 24] = w;
+                if (g_maple_rx_resync == 24 || (g_maple_rx_resync % 4096) == 0) {
+                    printf("[rxdump] resync=%lu last 24 rejected words:",
+                           (unsigned long)g_maple_rx_resync);
+                    for (int i = 0; i < 24; i++)
+                        printf(" %02x", (unsigned)(rej[(g_maple_rx_resync + i) % 24] & 0xff));
+                    printf("\n");
                 }
                 hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
                 hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
