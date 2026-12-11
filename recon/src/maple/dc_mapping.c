@@ -99,14 +99,29 @@ static void build_all_buttons(const uint8_t *gp)
 }
 
 // Twin-stick (case 5): second analog stick drives DPAD2; triggers map to D/trigger.
+// Standard base plus the right stick thresholded onto the DPAD2 bits (declared via the
+// expanded capability word for this layout). Thresholds match the case-2 comment's
+// trigger thresholds (>0xc7 / <0x39). TODO(verify @0x1000098c case 5): exact mask table.
+static void build_twinstick(const uint8_t *gp)
+{
+    build_standard(gp);
+    uint16_t btn;
+    memcpy(&btn, &g_dc_controller_cond.buttons, 2);
+    if (gp[0x14] < 0x39) btn &= ~DC_DPAD2_UP;
+    if (gp[0x14] > 0xc7) btn &= ~DC_DPAD2_DOWN;
+    if (gp[0x13] < 0x39) btn &= ~DC_DPAD2_LEFT;
+    if (gp[0x13] > 0xc7) btn &= ~DC_DPAD2_RIGHT;
+    memcpy(&g_dc_controller_cond.buttons, &btn, 2);
+}
+
 // Fight-stick (case 6): RB/RT -> Z/C, LB -> RT (per README). Racing (case 4): steering on
 // the main X axis, throttle/brake on triggers. These cases in FUN_1000098c are large unrolled
 // tables; they are reconstructed structurally here and flagged for verification.
 static void build_variant(const uint8_t *gp, int layout)
 {
-    // TODO(verify @0x1000098c cases 2/4/5/6): reconstruct each from its mask table. For now the
+    // TODO(verify @0x1000098c cases 4/6): reconstruct each from its mask table. For now the
     // standard builder is applied so the device still enumerates and plays; variant-specific
-    // remaps (Z/C shoulders, twin-stick DPAD2, fight-stick Z/C, racing wheel) are pending.
+    // remaps (fight-stick Z/C, racing wheel) are pending.
     build_standard(gp);
     (void)layout;
 }
@@ -117,8 +132,8 @@ void dc_build_condition(const uint8_t *gp, int active_layout)
     switch (active_layout) {
     case LAYOUT_STANDARD:    build_standard(gp); break;
     case LAYOUT_ALL_BUTTONS: build_all_buttons(gp); break;
+    case LAYOUT_TWINSTICK:   build_twinstick(gp); break;
     case LAYOUT_RACING:
-    case LAYOUT_TWINSTICK:
     case LAYOUT_FIGHTSTICK:
     case LAYOUT_CUSTOM:      build_variant(gp, active_layout); break;
     default:                 build_standard(gp); break;

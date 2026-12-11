@@ -33,14 +33,19 @@ void maple_build_device_info_blocks(void *ref_, void *body_, int func)
     if (func == MAPLE_FUNC_CONTROLLER) {
         funccode = 0x00000001;
         switch (g_active_layout) {
-        // Layout 3 now reports the canonical real-pad capability word (console reads
-        // 0x000f06fe). The original used the expanded 0xffff3f00 here, but Atomiswave
-        // conversions (e.g. Dolphin Blue) parse the capability mask and misread Start
-        // against the expanded claim; a genuine Sega pad reports the canonical word.
-        case 1: case 3: fdata0 = 0xfe060f00; name = dc_name_controller; break;
+        // Layouts 1/3 report the canonical real-pad button mask plus the Ha2/Va2 second-
+        // analog bits (console reads 0x003f06fe = 0x000f06fe | bits 20/21). The original
+        // used the fully expanded 0xffff3f00, but Atomiswave conversions (e.g. Dolphin
+        // Blue) parse the capability mask and misread Start against the phantom button
+        // claims; keeping the button half canonical preserves that fix, while declaring
+        // Ha2/Va2 only matches the joy2x/joy2y bytes the condition already transmits
+        // (capability-ordered parsers see no offset shift before or at those axes).
+        case 1: case 3: fdata0 = 0xfe063f00; name = dc_name_controller; break;
         case 2:         fdata0 = 0xffff3f00; name = dc_name_twinstick;  break;
         case 4:         fdata0 = 0xfe000700; name = dc_name_racing;     break;
-        default:        fdata0 = 0xfe060f00; name = dc_name_controller; break;
+        // Twin-stick layout announces the expanded word so DPAD2 bits are declared.
+        case 5:         fdata0 = 0xffff3f00; name = dc_name_twinstick;  break;
+        default:        fdata0 = 0xfe063f00; name = dc_name_controller; break;
         }
     } else if (func == MAPLE_FUNC_KEYBOARD) {
         funccode = 0x00000040;
