@@ -77,36 +77,29 @@ extern volatile uint64_t g_bp32_last_report_us;
 static btstack_timer_source_t s_stall_timer;
 static btstack_packet_callback_registration_t s_hci_cb;
 
-// Option A (dual-mode transport fix): an Xbox pad enumerates over BLE (hids_cid set) but
-// ALSO brings up a BR/EDR classic ACL. That stray classic handle is the one that enters
-// sniff (bench: MODE_CHANGE mode=2 on a "BLE" pad) and it desyncs our handle bookkeeping,
-// so gap_le_connection_interval reads 0 and the interval watchdog pins nothing while the
-// real BLE notification flow stalls for seconds. When the active pad IS BLE, drop any
-// classic ACL so one transport owns the link. Guarded by transport type, so classic-only
-// pads (PS3/PS4/older Xbox) are never touched.
-static bool active_pad_is_ble(void)
+// Classic-path freeze fix (step A, corrected on bench 2026-12-11): the Xbox pad is a single
+// BR/EDR classic ACL (handle shows gap_get_connection_type == GAP_CONNECTION_ACL == 1), NOT
+// a BLE pad with a stray classic link as first theorized — there is only one connection. It
+// enters sniff (MODE_CHANGE mode=2) and the HID report stream then freezes for seconds. We
+// must NOT disconnect it (it's the pad itself) and must NOT deny sniff at setup (that broke
+// enumeration). Instead, actively exit sniff whenever a classic link enters it, pulling the
+// controller back to active mode. Harmless on links that never sniff.
+static void exit_sniff_on_classic_links(void)
 {
-    return s_active && s_active->hids_cid != 0xffff;
-}
-
-static void drop_stray_classic_acls(void)
-{
-    if (!active_pad_is_ble()) return;
     btstack_linked_list_iterator_t it;
     hci_connections_get_iterator(&it);
     while (btstack_linked_list_iterator_has_next(&it)) {
         hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
-        if (gap_get_connection_type(c->con_handle) == GAP_CONNECTION_ACL) {
-            printf("[bt] dropping stray classic ACL handle=0x%04x (BLE pad active)\n",
-                   c->con_handle);
-            gap_disconnect(c->con_handle);
-        }
+        if (gap_get_connection_type(c->con_handle) == GAP_CONNECTION_ACL)
+            gap_sniff_mode_exit(c->con_handle);
     }
 }
 
 static void stall_tick(btstack_timer_source_t *ts)
 {
-    drop_stray_classic_acls();
+    // While a pad is connected, keep classic links out of sniff (catch-all for a sniff entry
+    // we might miss on the event, or a re-entry after our exit request).
+    if (s_connected) exit_sniff_on_classic_links();
     if (s_connected) {
         uint32_t age_ms = (uint32_t)((time_us_64() - g_bp32_last_report_us) / 1000);
         if (age_ms > 500) {
@@ -141,9 +134,12 @@ static void hci_diag_handler(uint8_t packet_type, uint16_t channel, uint8_t *pac
         printf("[bt] MODE_CHANGE handle=0x%04x mode=%u interval=%u*0.625ms status=0x%02x\n",
                little_endian_read_16(packet, 3), packet[5],
                little_endian_read_16(packet, 6), packet[2]);
-        // A classic link going to sniff (mode=2) while our active pad is BLE is the stray
-        // dual-mode ACL — drop it now instead of waiting for the next 1 Hz sweep.
-        if (packet[5] == 2) drop_stray_classic_acls();
+        // Classic link entered sniff (mode=2): exit it now so the pad returns to active mode
+        // instead of leaving the HID report stream parked until the next 1 Hz sweep.
+        if (packet[5] == 2) {
+            uint8_t st = gap_sniff_mode_exit(little_endian_read_16(packet, 3));
+            printf("[bt] exit-sniff handle=0x%04x -> 0x%02x\n", little_endian_read_16(packet, 3), st);
+        }
         break;
     case HCI_EVENT_LE_META:
         if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE)
