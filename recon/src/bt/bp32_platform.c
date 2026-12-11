@@ -106,6 +106,13 @@ static void hci_diag_handler(uint8_t packet_type, uint16_t channel, uint8_t *pac
                hci_event_disconnection_complete_get_connection_handle(packet),
                hci_event_disconnection_complete_get_reason(packet));
         break;
+    case HCI_EVENT_MODE_CHANGE:
+        // status[2] handle[3..4] mode[5] interval[6..7] — 0=active, 2=sniff. An Xbox pad
+        // parking itself in sniff is the burst/freeze signature on the classic path.
+        printf("[bt] MODE_CHANGE handle=0x%04x mode=%u interval=%u*0.625ms status=0x%02x\n",
+               little_endian_read_16(packet, 3), packet[5],
+               little_endian_read_16(packet, 6), packet[2]);
+        break;
     case HCI_EVENT_LE_META:
         if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE)
             printf("[ble] conn update: status=0x%02x iv=%u*1.25ms latency=%u timeout=%u*10ms\n",
@@ -122,6 +129,12 @@ static void p2m_on_init_complete(void)
 {
     uni_bt_enable_new_connections_unsafe(true);   // accept pairings
     // optional: uni_bt_del_keys_unsafe() to clear old bonds
+    // Classic-path latency fix: upstream bluepad32 enables sniff mode in the default link
+    // policy (uni_bt_bredr.c) and nothing ever exits it, so a BR/EDR Xbox pad parks itself
+    // in a long sniff interval mid-game (bench: report stream frozen 0.5-10 s, then bursts).
+    // Re-set the policy without the sniff bit; the controller then rejects sniff requests
+    // and the pad stays in active mode. Runs after uni_bt setup, so this override wins.
+    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
     s_hci_cb.callback = hci_diag_handler;
     hci_add_event_handler(&s_hci_cb);
     btstack_run_loop_set_timer_handler(&s_stall_timer, stall_tick);
