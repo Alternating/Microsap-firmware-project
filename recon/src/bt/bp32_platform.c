@@ -68,10 +68,65 @@ static void gamepad_to_p2m(const uni_gamepad_t *gp, p2m_gamepad_t *out)
 // --- uni_platform callbacks (match p2m_bp32_* in the original) ---
 static void p2m_init(int argc, const char **argv) { (void)argc; (void)argv; gp_neutral(&s_gamepad); }
 
+// Stall/disconnect diagnostics (v1.02 open item). The iv_watchdog below runs in the report
+// callback, so during a report stall it is blind; this timer runs in BT context regardless
+// and prints the live LE interval while the stream is stale. The HCI listener captures the
+// reason code of spontaneous disconnects and every mid-game connection-parameter change.
+extern volatile uint32_t g_bp32_reports;
+extern volatile uint64_t g_bp32_last_report_us;
+static btstack_timer_source_t s_stall_timer;
+static btstack_packet_callback_registration_t s_hci_cb;
+
+static void stall_tick(btstack_timer_source_t *ts)
+{
+    if (s_connected) {
+        uint32_t age_ms = (uint32_t)((time_us_64() - g_bp32_last_report_us) / 1000);
+        if (age_ms > 500) {
+            btstack_linked_list_iterator_t it;
+            hci_connections_get_iterator(&it);
+            while (btstack_linked_list_iterator_has_next(&it)) {
+                hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
+                printf("[ble] STALL age=%lums handle=0x%04x iv=%u*1.25ms\n",
+                       (unsigned long)age_ms, c->con_handle,
+                       gap_le_connection_interval(c->con_handle));
+            }
+        }
+    }
+    btstack_run_loop_set_timer(ts, 1000);
+    btstack_run_loop_add_timer(ts);
+}
+
+static void hci_diag_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size)
+{
+    (void)channel; (void)size;
+    if (packet_type != HCI_EVENT_PACKET) return;
+    switch (hci_event_packet_get_type(packet)) {
+    case HCI_EVENT_DISCONNECTION_COMPLETE:
+        printf("[bt] DISCONNECT handle=0x%04x reason=0x%02x\n",
+               hci_event_disconnection_complete_get_connection_handle(packet),
+               hci_event_disconnection_complete_get_reason(packet));
+        break;
+    case HCI_EVENT_LE_META:
+        if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE)
+            printf("[ble] conn update: status=0x%02x iv=%u*1.25ms latency=%u timeout=%u*10ms\n",
+                   hci_subevent_le_connection_update_complete_get_status(packet),
+                   hci_subevent_le_connection_update_complete_get_conn_interval(packet),
+                   hci_subevent_le_connection_update_complete_get_conn_latency(packet),
+                   hci_subevent_le_connection_update_complete_get_supervision_timeout(packet));
+        break;
+    default: break;
+    }
+}
+
 static void p2m_on_init_complete(void)
 {
     uni_bt_enable_new_connections_unsafe(true);   // accept pairings
     // optional: uni_bt_del_keys_unsafe() to clear old bonds
+    s_hci_cb.callback = hci_diag_handler;
+    hci_add_event_handler(&s_hci_cb);
+    btstack_run_loop_set_timer_handler(&s_stall_timer, stall_tick);
+    btstack_run_loop_set_timer(&s_stall_timer, 1000);
+    btstack_run_loop_add_timer(&s_stall_timer);
 }
 
 static uni_error_t p2m_on_device_discovered(bd_addr_t addr, const char *name,
