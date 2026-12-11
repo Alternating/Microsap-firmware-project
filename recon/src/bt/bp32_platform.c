@@ -290,7 +290,20 @@ static struct uni_platform s_platform = {
 
 void bp32_platform_register(void) { uni_platform_set_custom(&s_platform); }
 
-const p2m_gamepad_t *bp32_get_gamepad(void) { return s_connected ? &s_gamepad : NULL; }
+// Stale-input guard: if the pad's report stream has gone silent (powered off mid-game, or a
+// link stall that never fired a clean disconnect), stop feeding its LAST held state to the
+// Dreamcast — neutralize so buttons/sticks read released. Fixes "commands still process after
+// I powered off the controller" (bench 2026-12-11). 400 ms ~= 40 missed reports at 100 Hz.
+#define BP32_STALE_INPUT_US 400000
+const p2m_gamepad_t *bp32_get_gamepad(void)
+{
+    if (!s_connected) return NULL;
+    if (g_bp32_last_report_us &&
+        (time_us_64() - g_bp32_last_report_us) > BP32_STALE_INPUT_US) {
+        gp_neutral(&s_gamepad);          // drop stale held inputs while the stream is dead
+    }
+    return &s_gamepad;
+}
 bool bp32_pad_connected(void) { return s_connected; }
 
 void bp32_set_rumble(uint8_t strength, uint16_t duration_ms)
