@@ -817,10 +817,6 @@ void maple_core1_main(void)
             break;
         case MAPLE_CMD_GET_CONDITION:
             g_maple_get_cond++;
-            if (frames_lo > 100) {
-                vmu_flush_dirty(vmu_buf, frames_lo, 0);
-                if (g_dual_vmu) vmu_flush_dirty(vmu_buf2, frames_lo, 0);
-            }
             if (dst & 0x20) {                          // addressed to main device
                 if (func == MAPLE_FUNC_CONTROLLER) {
                     out.header = MAPLE_HDR_DATA_COND_CONTROLLER;
@@ -861,6 +857,15 @@ cond_miss:;
                     printf("[cond-miss] dst=%02x func=%08lx len=%u\n",
                            dst, (unsigned long)func, len);
                 }
+            }
+            // Dirty-page flush AFTER the reply, not before: the internal-flash path parks
+            // both cores ~60 ms (erase+program), and doing that while the console waited for
+            // this very reply made it time out and re-enumerate (GTA3: save -> 32-page flush
+            // train -> seconds of bus+BT deafness). Post-reply, a flush costs at most the
+            // NEXT poll, and vmu_flush_dirty's flash path now self-paces to 1 page / 250 ms.
+            if (frames_lo > 100) {
+                vmu_flush_dirty(vmu_buf, frames_lo, 0);
+                if (g_dual_vmu) vmu_flush_dirty(vmu_buf2, frames_lo, 0);
             }
             break;
         case MAPLE_CMD_GET_MEDIA_INFO:

@@ -227,8 +227,14 @@ int vmu_flush_dirty(vmu_state_t *v)
 
     if (v->storage_mode == 0) {
         // Persist the dirty 4KB page to the internal bank region. flash_safe_execute parks
-        // the other core for the duration (both cores opted in at boot), so this is the
-        // sanctioned cross-core path. Called only in idle windows (frames_lo > 100).
+        // the other core for the duration (~60 ms erase+program), and the console never
+        // stops polling, so pace to one page per 250 ms: a save becomes isolated single-poll
+        // hiccups instead of a seconds-long blackout (GTA3 bench, 2026-12-10). Shared across
+        // slots: only slot 1 uses flash mode, and the stall is global anyway.
+        static uint64_t s_next_flash_us;
+        uint64_t now = time_us_64();
+        if (now < s_next_flash_us) return -1;      // deferred; page stays dirty
+        s_next_flash_us = now + 250000;
         struct pageop { uint32_t off; const uint8_t *src; } op = {
             INTERNAL_BANKS_FLASH_OFF + (uint32_t)v->bank * 0x20000 + page * 0x1000,
             &v->image[page * 0x1000]
