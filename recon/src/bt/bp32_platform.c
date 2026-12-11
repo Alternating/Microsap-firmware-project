@@ -129,12 +129,11 @@ static void p2m_on_init_complete(void)
 {
     uni_bt_enable_new_connections_unsafe(true);   // accept pairings
     // optional: uni_bt_del_keys_unsafe() to clear old bonds
-    // Classic-path latency fix: upstream bluepad32 enables sniff mode in the default link
-    // policy (uni_bt_bredr.c) and nothing ever exits it, so a BR/EDR Xbox pad parks itself
-    // in a long sniff interval mid-game (bench: report stream frozen 0.5-10 s, then bursts).
-    // Re-set the policy without the sniff bit; the controller then rejects sniff requests
-    // and the pad stays in active mode. Runs after uni_bt setup, so this override wins.
-    gap_set_default_link_policy_settings(LM_LINK_POLICY_ENABLE_ROLE_SWITCH);
+    // NOTE(bench 2026-12-11): denying sniff here (policy = ROLE_SWITCH only) made BR/EDR
+    // Xbox pads fail setup entirely — bluepad32 timed out and dropped the link itself
+    // (DISCONNECT reason=0x16, "uni_hid_device_disconnect: Unknown GAP connection type: 0").
+    // Xbox classic links RUN in sniff by design, so sniff must stay allowed; the stall hunt
+    // continues via the MODE_CHANGE log below (sniff intervals are now visible on serial).
     s_hci_cb.callback = hci_diag_handler;
     hci_add_event_handler(&s_hci_cb);
     btstack_run_loop_set_timer_handler(&s_stall_timer, stall_tick);

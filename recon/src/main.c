@@ -91,14 +91,24 @@ int main(void)
         usb_host_task();
 
     uint64_t hb = time_us_64();
+    // Per-service worst-case latency meter (us), printed+reset each heartbeat. The BT stack
+    // starves whenever core0 blocks; this fingers which service holds the loop (bench: pad
+    // report stream freezes seconds at a time with the link up and no HCI events).
+    static uint32_t svc_max[8];
+    #define TIMED(i, call) do { uint64_t _t = time_us_64(); call; \
+        uint32_t _d = (uint32_t)(time_us_64() - _t); if (_d > svc_max[i]) svc_max[i] = _d; } while (0)
+    uint64_t loop_prev = time_us_64();
     for (;;) {
-        usb_host_task();                  // 0x1000726c
-        controller_poll();                // 0x100002b0 (reads pads, runs custom+layout mapping)
-        rumble_tick();                    // 0x10007c70 (forward DC vibration to USB/BT pad)
-        slot2_tick();                     // slot 2's SD-or-Pulsar choice
-        oled_bootanim_service();          // boot animation loop (no-op once real art arrived)
-        oled_service();                   // present a frame core1 or the layout toggle kicked
-        sd_write_queue_service();         // write one VMU page core1 queued for the SD card
+        {   uint64_t now = time_us_64();
+            uint32_t gap = (uint32_t)(now - loop_prev); loop_prev = now;
+            if (gap > svc_max[7]) svc_max[7] = gap; }
+        TIMED(0, usb_host_task());        // 0x1000726c
+        TIMED(1, controller_poll());      // 0x100002b0 (reads pads, runs custom+layout mapping)
+        TIMED(2, rumble_tick());          // 0x10007c70 (forward DC vibration to USB/BT pad)
+        TIMED(3, slot2_tick());           // slot 2's SD-or-Pulsar choice
+        TIMED(4, oled_bootanim_service()); // boot animation loop (no-op once real art arrived)
+        TIMED(5, oled_service());         // present a frame core1 or the layout toggle kicked
+        TIMED(6, sd_write_queue_service()); // write one VMU page core1 queued for the SD card
 
         // connected-device indicator: show the active input source (BT / pad / kbd / mouse)
         // in the OLED top-middle band; only redraw when it changes.
@@ -186,6 +196,11 @@ int main(void)
                    gp ? " [pad active]" : "",
                    (unsigned long)rate, (unsigned long)age_ms,
                    c->buttons, c->ltrig, c->rtrig, c->joyx, c->joyy, c->joy2x, c->joy2y, pulsar_link_heartbeat());
+            printf("[svc] max-us usb=%lu ctl=%lu rum=%lu s2=%lu anim=%lu oled=%lu sdq=%lu loop=%lu\n",
+                   (unsigned long)svc_max[0], (unsigned long)svc_max[1], (unsigned long)svc_max[2],
+                   (unsigned long)svc_max[3], (unsigned long)svc_max[4], (unsigned long)svc_max[5],
+                   (unsigned long)svc_max[6], (unsigned long)svc_max[7]);
+            memset(svc_max, 0, sizeof svc_max);
         }
 
         // Serial console commands (debug UART): CLI reflash/reboot without touching BOOTSEL.
