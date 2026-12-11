@@ -285,7 +285,24 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                 // once — if the lost frame was its VMU probe (or our reply to it), the VMU
                 // stays invisible forever. Hide the VMU bit from the next few main-device
                 // replies, then restore it: the mask change makes KOS re-probe the slot.
-                g_subdev_renudge = 3;
+                //
+                // RATE-LIMITED (2026-12-11): at most one nudge per second, edge-triggered.
+                // dca3/GTA3's forked KOS (skmp/dca3-kos) re-probes any device whose
+                // maple_dev_valid() is false on EVERY vblank, and — lacking the unmerged
+                // one-frame-per-destination fix — DMAs that DEVINFO back-to-back with the
+                // GET_CONDITION to the same slot. Setting renudge on every resync pinned the
+                // VMU hidden, held maple_dev_valid() false, and the game then flooded DEVINFO
+                // every vblank: a self-sustaining resync storm unique to this game. Nudging at
+                // most 1 Hz lets the VMU stay visible, the device validate, and the flood stop,
+                // while still recovering the one-shot KOS 2.x probe loss it was added for.
+                {
+                    static uint64_t s_next_renudge_us;
+                    uint64_t now = time_us_64();
+                    if (g_subdev_renudge == 0 && now >= s_next_renudge_us) {
+                        g_subdev_renudge = 3;
+                        s_next_renudge_us = now + 1000000;
+                    }
+                }
                 // re-arming diagnostic: keep the last 24 rejected words in a ring and dump
                 // them at the 24th resync and then every 4096th, so resync storms deep into
                 // a session (KOS homebrew) still yield samples, not just the boot-time ones.
