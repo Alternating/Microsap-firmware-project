@@ -54,6 +54,8 @@ volatile uint32_t g_maple_frames, g_maple_dev_req, g_maple_get_cond;
 // raw RX activity: FIFO words pulled / resyncs on garbage — tells "no line activity" apart
 // from "activity we can't sync on"
 volatile uint32_t g_maple_rx_words, g_maple_rx_resync;
+volatile uint32_t g_maple_rx_badsum;     // complete frames that failed the XOR checksum
+static uint64_t g_prev_txend_us;         // when our previous TX finished (bus released)
 volatile uint32_t g_maple_cond_sent;   // controller condition replies actually transmitted
 volatile uint32_t g_maple_devreq_sent;  // DEVICE_STATUS replies actually transmitted
 volatile uint32_t g_maple_last_miss;    // latest unanswered GET_CONDITION: (func << 8) | dst
@@ -71,6 +73,7 @@ uint8_t g_subperiph_mask;
 // After an RX resync, hide the subdevice bits from this many main DEVICE_STATUS replies so
 // the console re-probes the VMU slot (KOS 2.x otherwise never retries a lost probe).
 static volatile uint8_t g_subdev_renudge;
+static volatile uint64_t g_last_vmu_devreq_us;   // last console DEVINFO aimed at the VMU
 // true when controller slot 2 hosts a second (SD-backed) VMU instead of the rumble pack; when
 // false, slot 2's buffer backs the VMU docked in a Pulsar instead (pulsar_card.c)
 static bool g_dual_vmu;
@@ -302,10 +305,17 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                 // every vblank: a self-sustaining resync storm unique to this game. Nudging at
                 // most 1 Hz lets the VMU stay visible, the device validate, and the flood stop,
                 // while still recovering the one-shot KOS 2.x probe loss it was added for.
+                // GATED (2026-12-12): additionally, only nudge when the console has NOT
+                // probed the VMU recently. The nudge exists for KOS 2.x, which probes a
+                // subdevice exactly once and needs the mask toggle to retry; a console that
+                // is already re-probing on its own (dca3 re-probes every vblank) needs no
+                // nudge — hiding the mask there just invalidates the device it was about to
+                // accept, sustaining the probe flood (GTA3 stuck at load, bench 2026-12-12).
                 {
                     static uint64_t s_next_renudge_us;
                     uint64_t now = time_us_64();
-                    if (g_subdev_renudge == 0 && now >= s_next_renudge_us) {
+                    if (g_subdev_renudge == 0 && now >= s_next_renudge_us &&
+                        (g_last_vmu_devreq_us == 0 || now - g_last_vmu_devreq_us > 2000000)) {
                         g_subdev_renudge = 3;
                         s_next_renudge_us = now + 1000000;
                     }
@@ -314,12 +324,22 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                 // them at the 24th resync and then every 4096th, so resync storms deep into
                 // a session (KOS homebrew) still yield samples, not just the boot-time ones.
                 static uint32_t rej[24];
+                static uint32_t rejdtx[24];   // us since our last TX end, per rejected word
                 rej[(g_maple_rx_resync - 1) % 24] = w;
+                {
+                    uint64_t dtx = time_us_64() - g_prev_txend_us;
+                    rejdtx[(g_maple_rx_resync - 1) % 24] =
+                        dtx > 0xffffffffu ? 0xffffffffu : (uint32_t)dtx;
+                }
                 if (g_maple_rx_resync == 24 || (g_maple_rx_resync % 4096) == 0) {
-                    printf("[rxdump] resync=%lu last 24 rejected words:",
-                           (unsigned long)g_maple_rx_resync);
+                    printf("[rxdump] resync=%lu badsum=%lu last 24 rejected words:",
+                           (unsigned long)g_maple_rx_resync,
+                           (unsigned long)g_maple_rx_badsum);
                     for (int i = 0; i < 24; i++)
                         printf(" %02x", (unsigned)(rej[(g_maple_rx_resync + i) % 24] & 0xff));
+                    printf("\n[rxdump] us-after-txend:");
+                    for (int i = 0; i < 24; i++)
+                        printf(" %lu", (unsigned long)rejdtx[(g_maple_rx_resync + i) % 24]);
                     printf("\n");
                 }
                 hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
@@ -331,8 +351,11 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
         g_rx_buf[idx++] = byte;
         if (idx == 1)
             expect = (int16_t)byte * 4 + 5;             // len*4 payload + 4 hdr + 1 xor
-        else if (idx == expect)
-            return (xorsum == byte) ? 0 : -1;           // final byte is the checksum
+        else if (idx == expect) {
+            if (xorsum == byte) return 0;               // final byte is the checksum
+            g_maple_rx_badsum++;
+            return -1;
+        }
         xorsum ^= byte;
         prev = raw;
     }
@@ -356,7 +379,6 @@ bool maple_dual_vmu(void)
     return g_dual_vmu;
 }
 static uint64_t g_rx_frame_us;          // when the current RX frame's parse began
-static uint64_t g_prev_txend_us;        // when our previous TX finished (bus released)
 // One-shot captures of the exact staged TX bytes (header+payload+xor) for the first
 // main-device and first VMU DEVICE_STATUS replies; core0's heartbeat prints then clears.
 uint8_t g_txdump_main[120], g_txdump_vmu[120];
@@ -735,13 +757,14 @@ void maple_core1_main(void)
             g_devinfo_rebuild = 0;
         }
 
-        // (d) receive one frame; on error send nothing (original: tx "resend"? — raw shows
-        //     FUN_10001660 with DAT_10001ee8 header on rx error TODO(verify @0x10001c06))
-        if (maple_rx_frame(&rx_ctx) == -1) {
-            maple_frame_t err = { .header = /*DAT_10001ee8*/ 0, .payload = 0 };
-            maple_tx_frame(&tx_ctx, &err);
+        // (d) receive one frame; on checksum error send NOTHING. The original TXes some
+        //     header here (FUN_10001660 with DAT_10001ee8, likely a 0xFC retransmit request —
+        //     TODO(verify @0x10001c06)), but our placeholder was header 0: an all-zero cmd=0
+        //     frame. Under GTA3's resync bursts that malformed TX can collide with the
+        //     console's next poll (it has already timed out) and corrupt its RX mid-DMA —
+        //     crashed/froze the DC on bench 2026-12-12. Silence = console timeout + retry.
+        if (maple_rx_frame(&rx_ctx) == -1)
             continue;
-        }
         frames_lo++;
         g_maple_frames++;
         g_rx_frame_us = time_us_64();
@@ -792,6 +815,7 @@ void maple_core1_main(void)
                 // or late reply here leaves the VMU invisible to homebrew with no retry.
                 uint64_t t_gap = g_rx_frame_us - g_prev_txend_us;
                 uint64_t t_pre = time_us_64();
+                g_last_vmu_devreq_us = t_pre;    // console can see the VMU: suppress renudge
                 out.header = VMU_HDR(MAPLE_HDR_DEVICE_STATUS_VMU, vsrc);  // 0x0500011c, src per slot
                 out.payload = vmu_devinfo_body;        // both VMUs share the "Visual Memory" body
                 maple_tx_frame(&tx_ctx, &out);

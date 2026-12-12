@@ -77,32 +77,22 @@ extern volatile uint64_t g_bp32_last_report_us;
 static btstack_timer_source_t s_stall_timer;
 static btstack_packet_callback_registration_t s_hci_cb;
 
-// Classic-path freeze fix (step A, corrected on bench 2026-12-11): the Xbox pad is a single
-// BR/EDR classic ACL (handle shows gap_get_connection_type == GAP_CONNECTION_ACL == 1), NOT
-// a BLE pad with a stray classic link as first theorized — there is only one connection. It
-// enters sniff (MODE_CHANGE mode=2) and the HID report stream then freezes for seconds. We
-// must NOT disconnect it (it's the pad itself) and must NOT deny sniff at setup (that broke
-// enumeration). Instead, actively exit sniff whenever a classic link enters it, pulling the
-// controller back to active mode. Harmless on links that never sniff.
-static void exit_sniff_on_classic_links(void)
-{
-    btstack_linked_list_iterator_t it;
-    hci_connections_get_iterator(&it);
-    while (btstack_linked_list_iterator_has_next(&it)) {
-        hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
-        if (gap_get_connection_type(c->con_handle) == GAP_CONNECTION_ACL)
-            gap_sniff_mode_exit(c->con_handle);
-    }
-}
+// Classic-path history: the Xbox pad is a single BR/EDR ACL that parks itself in sniff
+// (7.5 ms interval) when input is idle. We used to force it back to active on every entry;
+// that caused a mode-change war whose blocking printfs starved core0 (GTA3 bench
+// 2026-12-12), and the sniff interval itself is harmless for HID. Count events instead.
+volatile uint32_t g_bt_mode_changes;
 
 static void stall_tick(btstack_timer_source_t *ts)
 {
-    // While a pad is connected, keep classic links out of sniff (catch-all for a sniff entry
-    // we might miss on the event, or a re-entry after our exit request).
-    if (s_connected) exit_sniff_on_classic_links();
+    // NOTE(2026-12-12): the exit-sniff sweep is gone — see the MODE_CHANGE handler. On
+    // classic HID an idle pad is legitimately silent (report-on-change), so a growing report
+    // age is NOT by itself a stall; keep the connection dump but print it rarely.
     if (s_connected) {
         uint32_t age_ms = (uint32_t)((time_us_64() - g_bp32_last_report_us) / 1000);
-        if (age_ms > 500) {
+        static uint64_t s_next_stall_print_us;
+        if (age_ms > 500 && time_us_64() >= s_next_stall_print_us) {
+            s_next_stall_print_us = time_us_64() + 10000000;
             btstack_linked_list_iterator_t it;
             hci_connections_get_iterator(&it);
             while (btstack_linked_list_iterator_has_next(&it)) {
@@ -128,19 +118,24 @@ static void hci_diag_handler(uint8_t packet_type, uint16_t channel, uint8_t *pac
                hci_event_disconnection_complete_get_connection_handle(packet),
                hci_event_disconnection_complete_get_reason(packet));
         break;
-    case HCI_EVENT_MODE_CHANGE:
-        // status[2] handle[3..4] mode[5] interval[6..7] — 0=active, 2=sniff. An Xbox pad
-        // parking itself in sniff is the burst/freeze signature on the classic path.
-        printf("[bt] MODE_CHANGE handle=0x%04x mode=%u interval=%u*0.625ms status=0x%02x\n",
-               little_endian_read_16(packet, 3), packet[5],
-               little_endian_read_16(packet, 6), packet[2]);
-        // Classic link entered sniff (mode=2): exit it now so the pad returns to active mode
-        // instead of leaving the HID report stream parked until the next 1 Hz sweep.
-        if (packet[5] == 2) {
-            uint8_t st = gap_sniff_mode_exit(little_endian_read_16(packet, 3));
-            printf("[bt] exit-sniff handle=0x%04x -> 0x%02x\n", little_endian_read_16(packet, 3), st);
+    case HCI_EVENT_MODE_CHANGE: {
+        // status[2] handle[3..4] mode[5] interval[6..7] — 0=active, 2=sniff. The Xbox pad
+        // parks itself in sniff (7.5 ms interval) whenever input is idle; that interval is
+        // fine for HID, and exiting sniff on every entry started a mode-change war (~70
+        // events/s) whose blocking printfs starved core0/btstack (GTA3 bench 2026-12-12).
+        // Let the pad sniff; only log, rate-limited, with a running count.
+        g_bt_mode_changes++;
+        static uint64_t s_next_mc_print_us;
+        uint64_t now = time_us_64();
+        if (now >= s_next_mc_print_us) {
+            s_next_mc_print_us = now + 10000000;
+            printf("[bt] MODE_CHANGE #%lu handle=0x%04x mode=%u interval=%u*0.625ms status=0x%02x\n",
+                   (unsigned long)g_bt_mode_changes,
+                   little_endian_read_16(packet, 3), packet[5],
+                   little_endian_read_16(packet, 6), packet[2]);
         }
         break;
+    }
     case HCI_EVENT_LE_META:
         if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE)
             printf("[ble] conn update: status=0x%02x iv=%u*1.25ms latency=%u timeout=%u*10ms\n",
@@ -215,6 +210,25 @@ static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
     printf("[bt] ready: %s vid=%04x pid=%04x ctype=%d transport=%s desc_len=%d\n",
            d->name, d->vendor_id, d->product_id, (int)d->controller_type,
            d->hids_cid ? "BLE" : "BR/EDR", (int)d->hid_descriptor_len);
+    // Deny sniff per-connection now that setup is complete. The Xbox pad parks itself in
+    // sniff right after connect and its report stream then trickles/freezes (buttons lost,
+    // bench 2026-12-12). Denying sniff in the DEFAULT policy broke pairing setup
+    // (DISCONNECT 0x16), but rewriting this connection's policy post-setup is safe: the
+    // controller silently rejects the pad's sniff requests from here on. 0x0001 = role
+    // switch only. Also exit any sniff it already entered during setup.
+    {
+        btstack_linked_list_iterator_t it;
+        hci_connections_get_iterator(&it);
+        while (btstack_linked_list_iterator_has_next(&it)) {
+            hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
+            if (gap_get_connection_type(c->con_handle) == GAP_CONNECTION_ACL) {
+                hci_send_cmd(&hci_write_link_policy_settings, c->con_handle, 0x0001);
+                gap_sniff_mode_exit(c->con_handle);
+                printf("[bt] sniff denied on handle 0x%04x (link policy -> role switch only)\n",
+                       c->con_handle);
+            }
+        }
+    }
     // BENCH 2026-12-06: Pulsar GATT discovery temporarily disabled for the latency hunt —
     // its service query times out after 30 s on Xbox BLE pads (ATT 0x7f) and a pending GATT
     // transaction can throttle HID notifications. Re-enable once discovery is made fast-fail.

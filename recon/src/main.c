@@ -184,10 +184,12 @@ int main(void)
                 printf("\n");
             }
             extern volatile uint32_t g_maple_lcd_minfo, g_maple_lcd_writes;
-            printf("[hb] sd=%u usb_pad=%d xpad=%d bt_pad=%d layout=%d | DC rxw=%lu rsync=%lu frames=%lu "
+            extern volatile uint32_t g_maple_rx_badsum;
+            printf("[hb] sd=%u usb_pad=%d xpad=%d bt_pad=%d layout=%d | DC rxw=%lu rsync=%lu bsum=%lu frames=%lu "
                    "devreq=%lu/%lu cond=%lu/%lu lcd=%lu/%lu miss=%06lx%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x | pulsar=%s\n",
                    g_storage_status, usb_pad_connected(), xinput_pad_connected(), bp32_pad_connected(), g_active_layout,
                    (unsigned long)g_maple_rx_words, (unsigned long)g_maple_rx_resync,
+                   (unsigned long)g_maple_rx_badsum,
                    (unsigned long)g_maple_frames, (unsigned long)g_maple_dev_req,
                    (unsigned long)g_maple_devreq_sent,
                    (unsigned long)g_maple_get_cond, (unsigned long)g_maple_cond_sent,
