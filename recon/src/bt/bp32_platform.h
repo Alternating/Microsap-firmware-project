@@ -8,6 +8,13 @@
 #include <stdbool.h>
 #include "../config/mapping.h"   // p2m_gamepad_t
 
+// Option B: force dual-mode pads onto BLE by disabling BR/EDR classic entirely (bluepad32
+// bredr setup skipped + classic page/inquiry scan off). Shared by bt_main.c and bp32_platform.c.
+// Set to 0 to restore dual-transport. Blocks classic-only pads (PS3/PS4) while on.
+#ifndef P2M_BLE_ONLY
+#define P2M_BLE_ONLY 1
+#endif
+
 // Register this platform with Bluepad32 before uni_init(). from p2m_bp32_* (0x100082dc..)
 void bp32_platform_register(void);
 

@@ -162,6 +162,15 @@ static void p2m_on_init_complete(void)
     // (DISCONNECT reason=0x16, "uni_hid_device_disconnect: Unknown GAP connection type: 0").
     // Xbox classic links RUN in sniff by design, so sniff must stay allowed; the stall hunt
     // continues via the MODE_CHANGE log below (sniff intervals are now visible on serial).
+#if defined(P2M_BLE_ONLY) && P2M_BLE_ONLY
+    // Option B completion: disabling bluepad32's BR/EDR handling alone still let the pad PAGE us
+    // over classic (L2CAP opened -> "could not find device" -> reject -> pad retried classic
+    // forever, never falling back to BLE). Refuse incoming classic pages at the link level so a
+    // dual-mode pad has no classic path and must advertise/connect BLE.
+    gap_connectable_control(0);     // no page scan: refuse incoming BR/EDR connections
+    gap_discoverable_control(0);    // no inquiry scan
+    printf("[bt] classic page/inquiry scan OFF (BLE-only, option B)\n");
+#endif
     s_hci_cb.callback = hci_diag_handler;
     hci_add_event_handler(&s_hci_cb);
     btstack_run_loop_set_timer_handler(&s_stall_timer, stall_tick);
