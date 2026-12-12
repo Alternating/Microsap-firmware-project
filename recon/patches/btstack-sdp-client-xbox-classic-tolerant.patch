@@ -1,0 +1,117 @@
+diff --git a/src/classic/sdp_client.c b/src/classic/sdp_client.c
+index 0c6affcba..e769e2df3 100644
+--- a/src/classic/sdp_client.c
++++ b/src/classic/sdp_client.c
+@@ -48,6 +48,7 @@
+ #include "btstack_event.h"
+ #include "classic/core.h"
+ #include "classic/sdp_client.h"
++#include <stdio.h>   // P2M diag: SDP drop-path logging (Xbox classic SDP timeout hunt)
+ #include "classic/sdp_server.h"
+ #include "classic/sdp_util.h"
+ #include "hci_cmd.h"
+@@ -432,36 +433,44 @@ static void sdp_client_send_request(uint16_t channel){
+ static bool sdp_client_parse_service_search_attribute_response(uint8_t* packet, uint16_t size){
+ 
+     uint32_t offset = 3;
+-    if ((offset + 2 + 2) > size) return false;  // parameterLength + attributeListByteCount
++    if ((offset + 2 + 2) > size) { printf("[sdp] drop: hdr too short size=%u\n", size); return false; }  // parameterLength + attributeListByteCount
+     uint16_t parameterLength = big_endian_read_16(packet,offset);
+     offset+=2;
+     uint32_t response_end = offset + parameterLength;
+-    if (response_end != size) return false;
++    // P2M (Xbox classic): btstack v1.7+ requires parameterLength to EXACTLY match the packet
++    // (v1.6.2, which the working original firmware ships, tolerated trailing bytes). Some pads
++    // pad their SDP responses; tolerate like v1.6.2, reject only truncation.
++    if (response_end > size) { printf("[sdp] drop: truncated resp end=%lu size=%u\n", (unsigned long)response_end, size); return false; }
++    if (response_end != size)
++        printf("[sdp] tolerate: %u trailing byte(s) (len=%u size=%u)\n", (unsigned)(size - response_end), parameterLength, size);
+ 
+     // AttributeListByteCount <= mtu
+     uint16_t attributeListByteCount = big_endian_read_16(packet,offset);
+     offset+=2;
+     if (attributeListByteCount > sdp_client_mtu){
+-        log_info("SDP Client: AttributeListByteCount exceeds MaximumAttributeByteCount.");
++        printf("[sdp] drop: attrListByteCount %u > mtu %u\n", attributeListByteCount, sdp_client_mtu);
+         return false;
+     }
+ 
+     // AttributeLists
+-    if ((offset + attributeListByteCount) > response_end) return false;
++    if ((offset + attributeListByteCount) > response_end) { printf("[sdp] drop: attrList overruns (off=%lu cnt=%u end=%lu)\n", (unsigned long)offset, attributeListByteCount, (unsigned long)response_end); return false; }
+     uint8_t * attribute_lists = packet + offset;
+     offset+=attributeListByteCount;
+ 
+     // continuation state len
+-    if ((offset + 1) > response_end) return false;
++    if ((offset + 1) > response_end) { printf("[sdp] drop: no room for contState len\n"); return false; }
+     uint8_t continuation_state_len = packet[offset];
+     offset++;
+     if (continuation_state_len > sizeof(sdp_client_continuation_state)){
+-        log_info("SDP Client: ContinuationState length exceeds 16.");
++        printf("[sdp] drop: contState len %u > 16\n", continuation_state_len);
+         return false;
+     }
+ 
+-    // continuation state
+-    if ((offset + continuation_state_len) != response_end) return false;
++    // continuation state — v1.6.2 only required it to FIT; v1.8.3 requires it to END the packet.
++    // Tolerate the lenient placement (log it), reject only overrun.
++    if ((offset + continuation_state_len) > response_end) { printf("[sdp] drop: contState overruns\n"); return false; }
++    if ((offset + continuation_state_len) != response_end)
++        printf("[sdp] tolerate: contState not at end (off=%lu len=%u end=%lu)\n", (unsigned long)offset, continuation_state_len, (unsigned long)response_end);
+ 
+     sdp_client_parse_attribute_lists(attribute_lists, attributeListByteCount);
+     sdp_client_continuation_state_len = continuation_state_len;
+@@ -476,13 +485,13 @@ void sdp_client_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
+         if (size < 3) return;
+         uint16_t responseTransactionID = big_endian_read_16(packet,1);
+         if (responseTransactionID != sdp_client_transaction_id){
+-            log_error("Mismatching transaction ID, expected %u, found %u.", sdp_client_transaction_id, responseTransactionID);
++            printf("[sdp] drop: transaction id mismatch (want %u got %u)\n", sdp_client_transaction_id, responseTransactionID);
+             return;
+         }
+ 
+         sdp_pdu_id_t response_pdu_id = (sdp_pdu_id_t) packet[0];
+         if ((response_pdu_id != SDP_ErrorResponse) && (response_pdu_id != sdp_client_pdu_id)){
+-            log_info("SDP Client: Unexpected response PDU ID %u.", response_pdu_id);
++            printf("[sdp] drop: unexpected PDU id %u (want %u) - disconnecting\n", response_pdu_id, sdp_client_pdu_id);
+             l2cap_disconnect(sdp_client_sdp_cid);
+             return;
+         }
+@@ -511,7 +520,7 @@ void sdp_client_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *p
+         }
+ 
+         if (!response_valid){
+-            log_info("SDP Client: Malformed response PDU.");
++            printf("[sdp] drop: malformed response PDU - disconnecting\n");
+             l2cap_disconnect(sdp_client_sdp_cid);
+             return;
+         }
+@@ -720,7 +729,7 @@ static bool sdp_client_parse_service_search_response(uint8_t* packet, uint16_t s
+     uint8_t continuation_state_len = packet[offset];
+     offset++;
+     if (continuation_state_len > sizeof(sdp_client_continuation_state)){
+-        log_info("SDP Client: ContinuationState length exceeds 16.");
++        printf("[sdp] drop: contState len %u > 16\n", continuation_state_len);
+         return false;
+     }
+     if (offset + continuation_state_len != response_end) return false;
+@@ -744,7 +753,7 @@ static bool sdp_client_parse_service_attribute_response(uint8_t* packet, uint16_
+     uint16_t attributeListByteCount = big_endian_read_16(packet,offset);
+     offset+=2;
+     if (attributeListByteCount > sdp_client_mtu){
+-        log_info("SDP Client: AttributeListByteCount exceeds MaximumAttributeByteCount.");
++        printf("[sdp] drop: attrListByteCount %u > mtu %u\n", attributeListByteCount, sdp_client_mtu);
+         return false;
+     }
+ 
+@@ -758,7 +767,7 @@ static bool sdp_client_parse_service_attribute_response(uint8_t* packet, uint16_
+     uint8_t continuation_state_len = packet[offset];
+     offset++;
+     if (continuation_state_len > sizeof(sdp_client_continuation_state)){
+-        log_info("SDP Client: ContinuationState length exceeds 16.");
++        printf("[sdp] drop: contState len %u > 16\n", continuation_state_len);
+         return false;
+     }
+     if (offset + continuation_state_len != response_end) return false;
