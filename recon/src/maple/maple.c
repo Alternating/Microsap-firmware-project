@@ -25,7 +25,12 @@
 #include "pico/util/queue.h"
 #include "hardware/pio.h"
 #include "hardware/gpio.h"
+#include "hardware/structs/sio.h"   // sio_hw->gpio_set/gpio_clr for the scope trigger
 #include "maple.h"
+
+#ifndef SCOPE_TRIG_GPIO
+#define SCOPE_TRIG_GPIO 20          // bench: RX-resync scope trigger (Ch3); unused in std layout
+#endif
 #include "maple.pio.h"   // generated: maple_tx_program / maple_rx_program
 #include "maple_frames.h"   // decoded Maple response headers
 #include "pulsar_card.h"
@@ -279,7 +284,9 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
         if (!synced) {
             if ((w & 0xfc) == 0x84) {                   // start-pattern residue signature
                 synced = true; idx = 0; expect = 5; prev = raw;
+                sio_hw->gpio_clr = 1u << SCOPE_TRIG_GPIO;   // regained sync -> trigger low
             } else {                                     // garbage: clear FIFO, resync
+                sio_hw->gpio_set = 1u << SCOPE_TRIG_GPIO;   // lost sync -> trigger high
                 g_maple_rx_resync++;
                 // We provably dropped (part of) a frame. KOS 2.x probes a subdevice exactly
                 // once — if the lost frame was its VMU probe (or our reply to it), the VMU
@@ -674,7 +681,13 @@ void maple_core1_main(void)
     memset(g_rx_buf, 0, 0x400);
     static uint8_t g_storage_announce;     // @DAT_10001bb0
     g_storage_announce = 1;
-    printf("[core1] Maple PIO up on GPIO%u/%u\n", pin, pin+1);
+    // Scope trigger (bench): GPIO20 is driven HIGH on an RX resync and LOW on regained sync,
+    // so Ch3's rising edge marks the exact moment we lose frame sync. GPIO20 is unused in the
+    // standard bench layout. Pure diagnostic — remove for release builds.
+    gpio_init(SCOPE_TRIG_GPIO);
+    gpio_set_dir(SCOPE_TRIG_GPIO, GPIO_OUT);
+    gpio_put(SCOPE_TRIG_GPIO, 0);
+    printf("[core1] Maple PIO up on GPIO%u/%u (scope trig GPIO%u)\n", pin, pin+1, SCOPE_TRIG_GPIO);
     maple_loopback_test(&rx_ctx, &tx_ctx);       // hear our own TX: validates RX+TX end-to-end
     maple_line_probe(6000);                       // raw waveform of first console frame (6s window)
     puts("[core1] entering protocol loop (waiting for Dreamcast)");
