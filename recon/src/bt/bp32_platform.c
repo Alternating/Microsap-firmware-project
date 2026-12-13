@@ -271,12 +271,6 @@ static void p2m_on_controller_data(uni_hid_device_t *d, uni_controller_t *ctl)
     g_bp32_reports++;
     g_bp32_last_report_us = time_us_64();
     if (d->hids_cid) iv_watchdog(d);     // BLE pads only
-    // diagnostic: dump the raw uni button word on change (short token survives a lossy UART)
-    {
-        static uint32_t last_b = 0xffffffff;
-        uint32_t b = ctl->gamepad.buttons;
-        if (b != last_b) { last_b = b; printf("BX=%04x\n", (unsigned)b); }
-    }
     s_active = d;
     switch (ctl->klass) {
     case UNI_CONTROLLER_CLASS_GAMEPAD:
@@ -313,18 +307,15 @@ static struct uni_platform s_platform = {
 
 void bp32_platform_register(void) { uni_platform_set_custom(&s_platform); }
 
-// Stale-input guard: if the pad's report stream has gone silent (powered off mid-game, or a
-// link stall that never fired a clean disconnect), stop feeding its LAST held state to the
-// Dreamcast — neutralize so buttons/sticks read released. Fixes "commands still process after
-// I powered off the controller" (bench 2026-12-11). 400 ms ~= 40 missed reports at 100 Hz.
-#define BP32_STALE_INPUT_US 400000
+// NOTE(2026-12-12): the 400ms stale-input neutralize is GONE. Classic HID is report-on-
+// change: a HELD button sends exactly one report, so any silence timeout re-releases held
+// inputs (bench: menu scrolling went on/off/on/off). The guard existed for sniff-era silent
+// link freezes; with sniff denied a live link either flows or disconnects, and
+// p2m_on_device_disconnected() already neutralizes on disconnect (supervision timeout a few
+// seconds after a pad powers off mid-game — acceptable).
 const p2m_gamepad_t *bp32_get_gamepad(void)
 {
     if (!s_connected) return NULL;
-    if (g_bp32_last_report_us &&
-        (time_us_64() - g_bp32_last_report_us) > BP32_STALE_INPUT_US) {
-        gp_neutral(&s_gamepad);          // drop stale held inputs while the stream is dead
-    }
     return &s_gamepad;
 }
 bool bp32_pad_connected(void) { return s_connected; }

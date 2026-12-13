@@ -55,6 +55,9 @@ volatile uint32_t g_maple_frames, g_maple_dev_req, g_maple_get_cond;
 // from "activity we can't sync on"
 volatile uint32_t g_maple_rx_words, g_maple_rx_resync;
 volatile uint32_t g_maple_rx_badsum;     // complete frames that failed the XOR checksum
+// Heartbeat-interval aggregates of the controller condition actually transmitted.
+volatile uint16_t g_cond_btn_and = 0xffff;
+volatile uint8_t  g_cond_jx_min = 0xff, g_cond_jx_max, g_cond_jy_min = 0xff, g_cond_jy_max;
 static uint64_t g_prev_txend_us;         // when our previous TX finished (bus released)
 volatile uint32_t g_maple_cond_sent;   // controller condition replies actually transmitted
 volatile uint32_t g_maple_devreq_sent;  // DEVICE_STATUS replies actually transmitted
@@ -257,22 +260,34 @@ static void slot2_service(uint8_t *vmu_buf, uint8_t *vmu_buf2, uint32_t idle_fra
 // pattern leaves the stream misaligned by 2 bits, so bytes are rebuilt as
 // (prev & 3) << 6 | cur >> 2.  First synchronized byte whose FIFO word matches
 // (w & 0xfc) == 0x84 begins the frame.  Layout: [len][src][dst][cmd] + len*4 + xor.
-int maple_rx_frame(maple_pio_ctx_t *rx)
+// Re-arm the RX state machine: restart at program start, flush the FIFO, release SDCKB.
+// Called at TX END (maple_tx_frame tail) so the receiver is live within a couple of us of
+// the bus going idle, and once at protocol-loop start. It must NOT run on every
+// maple_rx_frame entry: dca3 DMAs its next frame back-to-back behind our reply (bench
+// 2026-12-12: rejected words timestamped 11-40us after TX end), and an entry-restart
+// destroys the words of a frame that is already arriving.
+void maple_rx_rearm(maple_pio_ctx_t *rx)
 {
     PIO pio = rx->pio;
     uint sm = rx->sm;
-
-    // restart RX SM at program start and clear its FIFO (XOR-alias FJOIN_RX toggle ×2)
     pio->sm[sm].instr = pio_encode_jmp(rx->offset) & 0x1f;    // raw: SM_INSTR = offset&0x1f
     hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
     hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
     hw_set_bits(&pio->ctrl, 1u << (PIO_CTRL_SM_RESTART_LSB + sm));
     pio->sm[sm].instr = pio_encode_jmp(rx->offset) & 0x1f;
-
     // release SDCKB back to input with pull-up (host drives the bus now)
     gpio_set_pulls(g_maple_pin + 1, true, false);
     gpioc_bit_oe_put(g_maple_pin + 1, 0);   // RP2350 GPIO coprocessor single-bit OE clear
                                             // TODO(verify @0x10001594): OUT vs OE register
+}
+
+// RX context for the TX-end re-arm (set once at protocol-loop init).
+static maple_pio_ctx_t *s_rearm_rx_ctx;
+
+int maple_rx_frame(maple_pio_ctx_t *rx)
+{
+    PIO pio = rx->pio;
+    uint sm = rx->sm;
 
     int idx = 0, expect = 5;
     uint8_t prev = 0, xorsum = 0;
@@ -342,9 +357,9 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                         printf(" %lu", (unsigned long)rejdtx[(g_maple_rx_resync + i) % 24]);
                     printf("\n");
                 }
-                hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
-                hw_xor_bits(&pio->sm[sm].shiftctrl, PIO_SM0_SHIFTCTRL_FJOIN_RX_BITS);
-                hw_set_bits(&pio->ctrl, 1u << (PIO_CTRL_SM_RESTART_LSB + sm));
+                // full re-arm: FIFO flush + SM restart + jump to program start (the old
+                // entry-restart used to redo the jmp; entry no longer touches the SM)
+                maple_rx_rearm(rx);
             }
             continue;
         }
@@ -459,6 +474,11 @@ void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
     pio_sm_set_consecutive_pindirs(pio, sm, pin, 2, false);
     hw_clear_bits(&pio->ctrl, 1u << sm);
     g_prev_txend_us = time_us_64();
+    // Re-arm RX NOW: during our TX the RX SM heard our own transmission (shared lines) and
+    // its FIFO/state is garbage. The console's next frame can start within tens of us of our
+    // last bit (dca3 back-to-back DMA) - it must land in a clean, armed receiver.
+    if (s_rearm_rx_ctx)
+        maple_rx_rearm(s_rearm_rx_ctx);
 }
 
 // ---- Line probe -------------------------------------------------------------------
@@ -713,6 +733,8 @@ void maple_core1_main(void)
     maple_loopback_test(&rx_ctx, &tx_ctx);       // hear our own TX: validates RX+TX end-to-end
     maple_line_probe(6000);                       // raw waveform of first console frame (6s window)
     puts("[core1] entering protocol loop (waiting for Dreamcast)");
+    s_rearm_rx_ctx = &rx_ctx;       // enable the TX-end RX re-arm from here on
+    maple_rx_rearm(&rx_ctx);        // initial arm (maple_rx_frame no longer restarts at entry)
     g_core1_ready = 1;              // signal core0 that the Maple engine is up
 
     // ---- Protocol loop ----
@@ -877,6 +899,15 @@ void maple_core1_main(void)
                     out.payload = (uint8_t *)&g_dc_controller_cond;
                     maple_tx_frame(&tx_ctx, &out);
                     g_maple_cond_sent++;
+                    // Aggregate what the console was actually TOLD since the last heartbeat:
+                    // buttons are active-low, so AND accumulates any pressed bit as a 0;
+                    // stick extremes catch brief deflections the 2s snapshot misses.
+                    g_cond_btn_and &= g_dc_controller_cond.buttons;
+                    uint8_t jx = g_dc_controller_cond.joyx, jy = g_dc_controller_cond.joyy;
+                    if (jx < g_cond_jx_min) g_cond_jx_min = jx;
+                    if (jx > g_cond_jx_max) g_cond_jx_max = jx;
+                    if (jy < g_cond_jy_min) g_cond_jy_min = jy;
+                    if (jy > g_cond_jy_max) g_cond_jy_max = jy;
                 } else if (func == MAPLE_FUNC_MOUSE) {
                     maple_tx_frame(&tx_ctx, /*mouse cond*/ &out);
                     g_dc_mouse_cond.dx = g_dc_mouse_cond.dy = 0x200;

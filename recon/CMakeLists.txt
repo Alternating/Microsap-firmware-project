@@ -91,6 +91,9 @@ target_compile_definitions(pico2maple PRIVATE
     PICO_CORE1_STACK_SIZE=0x1000     # VMU image is now static (.bss), so default stack is fine
     CFG_TUSB_CONFIG_FILE="tusb_config.h"
     CYW43_ENABLE_BLUETOOTH=1         # load the CYW43 BT firmware; without it HCI power-on fails
+    PICO_DEFAULT_UART_BAUD_RATE=921600  # stdio printf blocks the core0 control loop; at 115200
+                                        # the 3s heartbeat block stalled input ~40-100ms (felt as
+                                        # periodic stutter). 921600 cuts that to ~5-12ms.
 )
 
 # Debug console on the OLED header (Maple Tap v1 doesn't break out GPIO0). Routes stdio to

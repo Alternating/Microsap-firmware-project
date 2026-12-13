@@ -98,10 +98,12 @@ int main(void)
     #define TIMED(i, call) do { uint64_t _t = time_us_64(); call; \
         uint32_t _d = (uint32_t)(time_us_64() - _t); if (_d > svc_max[i]) svc_max[i] = _d; } while (0)
     uint64_t loop_prev = time_us_64();
+    static uint32_t s_loop_iters;
     for (;;) {
         {   uint64_t now = time_us_64();
             uint32_t gap = (uint32_t)(now - loop_prev); loop_prev = now;
-            if (gap > svc_max[7]) svc_max[7] = gap; }
+            if (gap > svc_max[7]) svc_max[7] = gap;
+            s_loop_iters++; }
         TIMED(0, usb_host_task());        // 0x1000726c
         TIMED(1, controller_poll());      // 0x100002b0 (reads pads, runs custom+layout mapping)
         TIMED(2, rumble_tick());          // 0x10007c70 (forward DC vibration to USB/BT pad)
@@ -185,6 +187,13 @@ int main(void)
             }
             extern volatile uint32_t g_maple_lcd_minfo, g_maple_lcd_writes;
             extern volatile uint32_t g_maple_rx_badsum;
+            extern volatile uint16_t g_cond_btn_and;
+            extern volatile uint8_t g_cond_jx_min, g_cond_jx_max, g_cond_jy_min, g_cond_jy_max;
+            printf("[sent] btnAND=%04x jx=%02x-%02x jy=%02x-%02x\n",
+                   g_cond_btn_and, g_cond_jx_min, g_cond_jx_max, g_cond_jy_min, g_cond_jy_max);
+            g_cond_btn_and = 0xffff;
+            g_cond_jx_min = 0xff; g_cond_jx_max = 0;
+            g_cond_jy_min = 0xff; g_cond_jy_max = 0;
             printf("[hb] sd=%u usb_pad=%d xpad=%d bt_pad=%d layout=%d | DC rxw=%lu rsync=%lu bsum=%lu frames=%lu "
                    "devreq=%lu/%lu cond=%lu/%lu lcd=%lu/%lu miss=%06lx%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x | pulsar=%s\n",
                    g_storage_status, usb_pad_connected(), xinput_pad_connected(), bp32_pad_connected(), g_active_layout,
@@ -198,10 +207,11 @@ int main(void)
                    gp ? " [pad active]" : "",
                    (unsigned long)rate, (unsigned long)age_ms,
                    c->buttons, c->ltrig, c->rtrig, c->joyx, c->joyy, c->joy2x, c->joy2y, pulsar_link_heartbeat());
-            printf("[svc] max-us usb=%lu ctl=%lu rum=%lu s2=%lu anim=%lu oled=%lu sdq=%lu loop=%lu\n",
+            printf("[svc] max-us usb=%lu ctl=%lu rum=%lu s2=%lu anim=%lu oled=%lu sdq=%lu loop=%lu iters=%lu\n",
                    (unsigned long)svc_max[0], (unsigned long)svc_max[1], (unsigned long)svc_max[2],
                    (unsigned long)svc_max[3], (unsigned long)svc_max[4], (unsigned long)svc_max[5],
-                   (unsigned long)svc_max[6], (unsigned long)svc_max[7]);
+                   (unsigned long)svc_max[6], (unsigned long)svc_max[7], (unsigned long)s_loop_iters);
+            s_loop_iters = 0;
             memset(svc_max, 0, sizeof svc_max);
         }
 
