@@ -61,7 +61,11 @@ static void build_standard(const uint8_t *gp)
     // all-buttons layout (RB -> C) for the few games that read it.
     if (gp[0x04]) btn &= ~DC_X;                  // X input   -> X
     if (gp[0x05]) btn &= ~DC_Y;                  // Y input   -> Y
-    if (gp[0x0f]) btn &= ~DC_Z;                  // RB input  -> Z
+    // Bumpers -> C/Z as the look buttons (dca3 dual-analog mode: Z=look left, C=look right,
+    // C+Z=look behind — src/core/Pad.cpp GetLookLeft/Right/BehindForCar). LB's legacy
+    // full-scale analog-R duplicate is gone: RT's analog covers that entirely now.
+    if (gp[0x10]) btn &= ~DC_Z;                  // LB input  -> Z (look left)
+    if (gp[0x0f]) btn &= ~DC_C;                  // RB input  -> C (look right)
     if (gp[0x07]) btn &= ~DC_START;              // START
     if (gp[0x09]) btn &= ~DC_DPAD_UP;
     if (gp[0x0a]) btn &= ~DC_DPAD_DOWN;
@@ -76,11 +80,7 @@ static void build_standard(const uint8_t *gp)
     // Deliberate deviation from the original: also route the Xbox RT analog into the DC
     // analog right trigger (racing games read it - e.g. Crazy Taxi gas). The original drove
     // DC-R only from LB as digital full; LB still works, and RT's C-at-full-pull remains.
-    {
-        uint8_t r = gp[0x10] ? 0xff : 0x00;
-        if (gp[0x0d] > r) r = gp[0x0d];
-        g_dc_controller_cond.rtrig = r;
-    }
+    g_dc_controller_cond.rtrig = gp[0x0d];
     g_dc_controller_cond.ltrig = gp[0x0e];
     g_dc_controller_cond.joyx  = snap_center(gp[0x11]);
     g_dc_controller_cond.joyy  = snap_center(gp[0x12]);
