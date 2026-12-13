@@ -59,6 +59,9 @@ volatile uint32_t g_core1_ticks;         // protocol-loop iterations (aliveness;
 volatile uint8_t  g_core1_phase;         // 1=housekeeping 2=rx-wait 3=handler/tx
 volatile uint32_t g_maple_rx_timeouts;   // rx waits that hit the 250ms silent-bus deadline
 volatile uint32_t g_maple_tx_wedges;     // TX feed/TXSTALL waits that hit their deadline
+uint32_t g_rxdump_rej[24];               // last 24 rejected RX words (core0 prints)
+uint32_t g_rxdump_dtx[24];               // us since our last TX end, per rejected word
+volatile uint8_t g_rxdump_pending;       // core1 requests a core0-side [rxdump] print
 // Heartbeat-interval aggregates of the controller condition actually transmitted.
 volatile uint16_t g_cond_btn_and = 0xffff;
 volatile uint8_t  g_cond_jx_min = 0xff, g_cond_jx_max, g_cond_jy_min = 0xff, g_cond_jy_max;
@@ -189,8 +192,13 @@ void maple_request_slot2(uint8_t choice) { s_slot2_choice = choice; }
 
 static void slot2_set_bit(bool on)
 {
+#ifdef P2M_BARE_CONTROLLER
+    (void)on;                              // bare A/B build: no subdevices, ever
+    g_subperiph_mask &= ~P2M_SUBPERIPH_RUMBLE;
+#else
     if (on) g_subperiph_mask |= P2M_SUBPERIPH_RUMBLE;
     else    g_subperiph_mask &= ~P2M_SUBPERIPH_RUMBLE;
+#endif
 }
 
 // One step per pass of the protocol loop, so Maple is answered throughout but for the SD read.
@@ -352,28 +360,21 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
                         s_next_renudge_us = now + 1000000;
                     }
                 }
-                // re-arming diagnostic: keep the last 24 rejected words in a ring and dump
-                // them at the 24th resync and then every 4096th, so resync storms deep into
-                // a session (KOS homebrew) still yield samples, not just the boot-time ones.
-                static uint32_t rej[24];
-                static uint32_t rejdtx[24];   // us since our last TX end, per rejected word
-                rej[(g_maple_rx_resync - 1) % 24] = w;
+                // re-arming diagnostic: keep the last 24 rejected words in a ring; CORE0
+                // prints them (hb tick) when g_rxdump_pending is set. core1 must NEVER
+                // printf in the protocol path: stdout is mutex-serialized across cores, so
+                // a core1 print can block ~ms behind core0's heartbeat while dca3's next
+                // back-to-back frame lands 11-40us later into an 8-word FIFO — the eaten
+                // frames caused the resync burst -> VMU re-probe spike -> console crash
+                // chain seen at both hard freezes (bench 2026-12-13, wired pad plays clean).
+                g_rxdump_rej[(g_maple_rx_resync - 1) % 24] = w;
                 {
                     uint64_t dtx = time_us_64() - g_prev_txend_us;
-                    rejdtx[(g_maple_rx_resync - 1) % 24] =
+                    g_rxdump_dtx[(g_maple_rx_resync - 1) % 24] =
                         dtx > 0xffffffffu ? 0xffffffffu : (uint32_t)dtx;
                 }
-                if (g_maple_rx_resync == 24 || (g_maple_rx_resync % 4096) == 0) {
-                    printf("[rxdump] resync=%lu badsum=%lu last 24 rejected words:",
-                           (unsigned long)g_maple_rx_resync,
-                           (unsigned long)g_maple_rx_badsum);
-                    for (int i = 0; i < 24; i++)
-                        printf(" %02x", (unsigned)(rej[(g_maple_rx_resync + i) % 24] & 0xff));
-                    printf("\n[rxdump] us-after-txend:");
-                    for (int i = 0; i < 24; i++)
-                        printf(" %lu", (unsigned long)rejdtx[(g_maple_rx_resync + i) % 24]);
-                    printf("\n");
-                }
+                if (g_maple_rx_resync == 24 || (g_maple_rx_resync % 4096) == 0)
+                    g_rxdump_pending = 1;
                 // full re-arm: FIFO flush + SM restart + jump to program start (the old
                 // entry-restart used to redo the jmp; entry no longer touches the SM)
                 maple_rx_rearm(rx);
@@ -684,6 +685,13 @@ void maple_core1_main(void)
     // TODO(oled): fix glyph offsets / page wrapping, then present the status screen here.
     // VMU re-enabled: its devinfo body is now byte-verified against the binary, and the
     // ALL_STATUS garbage reply (prime rejection suspect) is fixed.
+#ifdef P2M_BARE_CONTROLLER
+    // A/B discriminator build (bench 2026-12-13): present a bare controller — no VMU, no
+    // slot-2 device — so dca3 never exercises its VMU-LCD/save paths through us. If this
+    // build survives where the full build freezes, the dca3 hang lives in the subdevice
+    // interaction; if it still freezes, it's the controller data itself.
+    puts("[core1] BARE-CONTROLLER build: no VMU / no slot 2");
+#else
     g_subperiph_mask |= P2M_SUBPERIPH_VMU;        // slot 1 occupied (internal VMU)
 
     // Dual-VMU: if an SD card mounted, bring up a second VMU on controller slot 2 (SD-backed).
@@ -693,6 +701,7 @@ void maple_core1_main(void)
         g_subperiph_mask |= P2M_SUBPERIPH_RUMBLE; // slot-2 bit set; answered as a VMU below
         puts("[core1] slot 2: SD-backed VMU up (dual VMU; rumble disabled)");
     }
+#endif
     // Without the SD card, slot 2's buffer holds the VMU docked in a Pulsar, which the link
     // fills once one connects. With it, slot 2 boots as SD: no Pulsar is up before Bluetooth,
     // and slot2_service moves it once one connects, if chosen. Before g_core1_ready: core0
@@ -787,7 +796,9 @@ void maple_core1_main(void)
             vmu_bank_cycle(vmu_buf, g_bank_switch_req == 1, 0, 0);
             bank_debounce_deadline = 0;
             g_bank_switch_req = 0;
+#ifndef P2M_BARE_CONTROLLER
             g_subperiph_mask |= P2M_SUBPERIPH_VMU;
+#endif
         }
         // (a2) slot 2's backing, SD or the Pulsar's VMU, and its bit. Here, ahead of the receive,
         //      so the SD read that ends a switch never delays a reply to a frame already in.
@@ -865,14 +876,10 @@ void maple_core1_main(void)
                     g_txdump_main_len = 117;
                 }
             } else if (vp) {
-                // Subunit-enumeration timing (sampled BEFORE our reply overwrites txend):
-                // gap  = idle time between our previous TX ending and this probe's parse start
-                //        (KOS batches the probe right behind the main probe in one vblank);
-                // disp = parse-start -> reply-TX-start. KOS 2.x probes the slot ONCE — a lost
-                // or late reply here leaves the VMU invisible to homebrew with no retry.
-                uint64_t t_gap = g_rx_frame_us - g_prev_txend_us;
-                uint64_t t_pre = time_us_64();
-                g_last_vmu_devreq_us = t_pre;    // console can see the VMU: suppress renudge
+                // (Timing knowledge, measured 2026-12-12: console batches this probe right
+                // behind the main probe — gap ~10-20ms boot / back-to-back in dca3; our
+                // disp 5-18us, txdur ~570us. Do NOT printf here: see the rxdump note above.)
+                g_last_vmu_devreq_us = time_us_64();  // console sees the VMU: suppress renudge
                 out.header = VMU_HDR(MAPLE_HDR_DEVICE_STATUS_VMU, vsrc);  // 0x0500011c, src per slot
                 out.payload = vmu_devinfo_body;        // both VMUs share the "Visual Memory" body
                 maple_tx_frame(&tx_ctx, &out);
@@ -880,22 +887,10 @@ void maple_core1_main(void)
                     memcpy(g_txdump_vmu, g_tx_buf, 117);
                     g_txdump_vmu_len = 117;
                 }
-                static uint8_t sub_dr_logged;
-                if (sub_dr_logged < 12) {
-                    sub_dr_logged++;
-                    printf("[devreq] sub dst=%02x gap=%lldus disp=%lluus txdur=%lluus\n", dst,
-                           (long long)t_gap, (unsigned long long)(t_pre - g_rx_frame_us),
-                           (unsigned long long)(g_prev_txend_us - t_pre));
-                }
             } else if (to_rumble) {
                 maple_tx_frame(&tx_ctx, /*purupuru devinfo @0x100a2994 TODO*/ &out);
-            } else {
-                static uint8_t dr_miss_logged;
-                if (dr_miss_logged < 12) {
-                    dr_miss_logged++;
-                    printf("[devreq-miss] dst=%02x unanswered\n", dst);
-                }
             }
+            // unanswered probes show in the hb as devreq received minus sent — no print here
             break;
         case MAPLE_CMD_ALL_STATUS_REQ:
             // Original (case 2 of the dispatch): replies ONLY when addressed to the VMU

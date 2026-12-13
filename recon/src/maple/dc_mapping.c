@@ -54,7 +54,11 @@ static void build_standard(const uint8_t *gp)
     uint16_t btn = 0xffff;                       // all released (active low)
     if (gp[0x00]) btn &= ~DC_A;                  // A input   -> A
     if (gp[0x01]) btn &= ~DC_B;                  // B input   -> B
-    if (gp[0x0d] > 199) btn &= ~DC_C;            // LT analog -> C (trigger-as-button)
+    // NOTE: the original also fired C when RT passed 78% (trigger-as-button, from the era
+    // when RT did NOT drive the DC analog R). Now that RT feeds rtrig analog below, that
+    // legacy mapping made a full RT pull send TWO commands (analog R + C) — felt as a
+    // double input in GTA3 (bench 2026-12-13). Removed: C is available via the
+    // all-buttons layout (RB -> C) for the few games that read it.
     if (gp[0x04]) btn &= ~DC_X;                  // X input   -> X
     if (gp[0x05]) btn &= ~DC_Y;                  // Y input   -> Y
     if (gp[0x0f]) btn &= ~DC_Z;                  // RB input  -> Z

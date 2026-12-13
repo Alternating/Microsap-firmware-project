@@ -189,6 +189,20 @@ int main(void)
             extern volatile uint32_t g_maple_rx_badsum;
             extern volatile uint32_t g_core1_ticks, g_maple_rx_timeouts, g_maple_tx_wedges;
             extern volatile uint8_t g_core1_phase;
+            extern uint32_t g_rxdump_rej[24], g_rxdump_dtx[24];
+            extern volatile uint8_t g_rxdump_pending;
+            if (g_rxdump_pending) {        // core1-captured reject ring (core1 never prints)
+                g_rxdump_pending = 0;
+                uint32_t rs = g_maple_rx_resync;
+                printf("[rxdump] resync=%lu badsum=%lu last 24 rejected words:",
+                       (unsigned long)rs, (unsigned long)g_maple_rx_badsum);
+                for (int i = 0; i < 24; i++)
+                    printf(" %02x", (unsigned)(g_rxdump_rej[(rs + i) % 24] & 0xff));
+                printf("\n[rxdump] us-after-txend:");
+                for (int i = 0; i < 24; i++)
+                    printf(" %lu", (unsigned long)g_rxdump_dtx[(rs + i) % 24]);
+                printf("\n");
+            }
             extern volatile uint16_t g_cond_btn_and;
             extern volatile uint8_t g_cond_jx_min, g_cond_jx_max, g_cond_jy_min, g_cond_jy_max;
             printf("[sent] btnAND=%04x jx=%02x-%02x jy=%02x-%02x\n",
