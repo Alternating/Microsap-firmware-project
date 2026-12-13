@@ -55,6 +55,10 @@ volatile uint32_t g_maple_frames, g_maple_dev_req, g_maple_get_cond;
 // from "activity we can't sync on"
 volatile uint32_t g_maple_rx_words, g_maple_rx_resync;
 volatile uint32_t g_maple_rx_badsum;     // complete frames that failed the XOR checksum
+volatile uint32_t g_core1_ticks;         // protocol-loop iterations (aliveness; hb c1=)
+volatile uint8_t  g_core1_phase;         // 1=housekeeping 2=rx-wait 3=handler/tx
+volatile uint32_t g_maple_rx_timeouts;   // rx waits that hit the 250ms silent-bus deadline
+volatile uint32_t g_maple_tx_wedges;     // TX feed/TXSTALL waits that hit their deadline
 // Heartbeat-interval aggregates of the controller condition actually transmitted.
 volatile uint16_t g_cond_btn_and = 0xffff;
 volatile uint8_t  g_cond_jx_min = 0xff, g_cond_jx_max, g_cond_jy_min = 0xff, g_cond_jy_max;
@@ -293,8 +297,21 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
     uint8_t prev = 0, xorsum = 0;
     bool synced = false;
     for (;;) {
-        while (pio->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + sm)))
-            ;                                            // busy-poll (core1 dedicated)
+        // Busy-poll (core1 dedicated), bounded: a word-to-word gap on a live bus is ~us,
+        // so 250ms of silence means no frame is in flight. Return -2 and let the protocol
+        // loop re-arm the RX SM and tick its aliveness counter — a wedged/deaf receiver
+        // (bench 2026-12-12: core1 never recovered from a console hard-freeze, deaf across
+        // a DC reboot, counters frozen at frames=2699) now self-heals instead of blocking
+        // here forever.
+        {
+            uint32_t spins = 0;
+            uint64_t dl = time_us_64() + 250000;
+            while (pio->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + sm)))
+                if ((++spins & 0x3ff) == 0 && time_us_64() > dl) {
+                    g_maple_rx_timeouts++;
+                    return -2;
+                }
+        }
         uint32_t w = pio->rxf[sm];
         g_maple_rx_words++;
         uint8_t raw = (uint8_t)w;
@@ -455,15 +472,24 @@ void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
 
     // Feed one byte per FIFO word (<<24; TX program consumes 8 bits per word via autopull
     // threshold 8), then wait for true completion via the FDEBUG TXSTALL handshake.
+    // Bounded waits: a full reply is <1ms of bus time, so 5ms without progress means the
+    // TX SM is stuck (e.g. console froze holding a line a PIO wait is watching). Bail but
+    // still fall through to the release sequence below so the bus pins are always freed.
+    uint64_t txdl = time_us_64() + 5000;
     for (int i = 0; i < total; i++) {
         while (pio->fstat & (1u << (PIO_FSTAT_TXFULL_LSB + sm)))
-            ;
+            if (time_us_64() > txdl) { g_maple_tx_wedges++; goto tx_release; }
         pio->txf[sm] = (uint32_t)g_tx_buf[i] << 24;
     }
-    uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
-    while (!(pio->fdebug & stall)) ;
-    pio->fdebug = stall;                 // clear
-    while (!(pio->fdebug & stall)) ;     // set again = SM drained and stalled on pull
+    {
+        uint32_t stall = 1u << (PIO_FDEBUG_TXSTALL_LSB + sm);
+        while (!(pio->fdebug & stall))
+            if (time_us_64() > txdl) { g_maple_tx_wedges++; goto tx_release; }
+        pio->fdebug = stall;                 // clear
+        while (!(pio->fdebug & stall))       // set again = SM drained and stalled on pull
+            if (time_us_64() > txdl) { g_maple_tx_wedges++; goto tx_release; }
+    }
+tx_release:
 
     // Return the bus to idle/RX: SDCKB driven high momentarily then released to SIO input
     // with pull, both pins back to inputs, SM disabled.
@@ -743,6 +769,7 @@ void maple_core1_main(void)
     bool autosave_armed = false;
 
     for (;;) {
+        g_core1_phase = 1;               // housekeeping (slot2/SD service, devinfo rebuild)
         // (a) pending VMU bank switch, as the original: once the bus has been idle 100 frames,
         //     take slot 1's VMU off the bus so the console sees the card removed and drops its
         //     cached directory, wait DAT_1000217c (300 ms), switch, then put the card back.
@@ -785,8 +812,16 @@ void maple_core1_main(void)
         //     frame. Under GTA3's resync bursts that malformed TX can collide with the
         //     console's next poll (it has already timed out) and corrupt its RX mid-DMA —
         //     crashed/froze the DC on bench 2026-12-12. Silence = console timeout + retry.
-        if (maple_rx_frame(&rx_ctx) == -1)
+        g_core1_ticks++;                 // aliveness (hb c1=): a wedged core1 reads static
+        g_core1_phase = 2;
+        int rxr = maple_rx_frame(&rx_ctx);
+        if (rxr == -2) {                 // 250ms of bus silence: re-arm the receiver so a
+            maple_rx_rearm(&rx_ctx);     // dead/deaf RX SM recovers, then keep looping
             continue;
+        }
+        if (rxr == -1)
+            continue;
+        g_core1_phase = 3;
         frames_lo++;
         g_maple_frames++;
         g_rx_frame_us = time_us_64();

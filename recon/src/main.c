@@ -187,6 +187,8 @@ int main(void)
             }
             extern volatile uint32_t g_maple_lcd_minfo, g_maple_lcd_writes;
             extern volatile uint32_t g_maple_rx_badsum;
+            extern volatile uint32_t g_core1_ticks, g_maple_rx_timeouts, g_maple_tx_wedges;
+            extern volatile uint8_t g_core1_phase;
             extern volatile uint16_t g_cond_btn_and;
             extern volatile uint8_t g_cond_jx_min, g_cond_jx_max, g_cond_jy_min, g_cond_jy_max;
             printf("[sent] btnAND=%04x jx=%02x-%02x jy=%02x-%02x\n",
@@ -195,7 +197,7 @@ int main(void)
             g_cond_jx_min = 0xff; g_cond_jx_max = 0;
             g_cond_jy_min = 0xff; g_cond_jy_max = 0;
             printf("[hb] sd=%u usb_pad=%d xpad=%d bt_pad=%d layout=%d | DC rxw=%lu rsync=%lu bsum=%lu frames=%lu "
-                   "devreq=%lu/%lu cond=%lu/%lu lcd=%lu/%lu miss=%06lx%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x | pulsar=%s\n",
+                   "devreq=%lu/%lu cond=%lu/%lu lcd=%lu/%lu miss=%06lx c1=%lu/%u rxto=%lu txw=%lu%s | bt %lu/s age=%lums | out: btn=%04x lt=%02x rt=%02x stick=%02x,%02x s2=%02x,%02x | pulsar=%s\n",
                    g_storage_status, usb_pad_connected(), xinput_pad_connected(), bp32_pad_connected(), g_active_layout,
                    (unsigned long)g_maple_rx_words, (unsigned long)g_maple_rx_resync,
                    (unsigned long)g_maple_rx_badsum,
@@ -204,6 +206,8 @@ int main(void)
                    (unsigned long)g_maple_get_cond, (unsigned long)g_maple_cond_sent,
                    (unsigned long)g_maple_lcd_minfo, (unsigned long)g_maple_lcd_writes,
                    (unsigned long)g_maple_last_miss,
+                   (unsigned long)g_core1_ticks, (unsigned)g_core1_phase,
+                   (unsigned long)g_maple_rx_timeouts, (unsigned long)g_maple_tx_wedges,
                    gp ? " [pad active]" : "",
                    (unsigned long)rate, (unsigned long)age_ms,
                    c->buttons, c->ltrig, c->rtrig, c->joyx, c->joyy, c->joy2x, c->joy2y, pulsar_link_heartbeat());
