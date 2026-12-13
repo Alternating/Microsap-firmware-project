@@ -224,11 +224,6 @@ static uni_error_t p2m_on_device_ready(uni_hid_device_t *d)
             if (gap_get_connection_type(c->con_handle) == GAP_CONNECTION_ACL) {
                 hci_send_cmd(&hci_write_link_policy_settings, c->con_handle, 0x0001);
                 gap_sniff_mode_exit(c->con_handle);
-                // Cap sniff subrating too: the pad can enter sniff during setup (before the
-                // policy write lands) and then subrate the 7.5ms base interval up to seconds
-                // — reports then arrive in ~3s bursts (menu latency, bench 2026-12-13).
-                // 16 slots = 10ms keeps even a sniffed link responsive.
-                gap_sniff_subrating_configure(c->con_handle, 16, 16, 16);
                 printf("[bt] sniff denied on handle 0x%04x (link policy -> role switch only)\n",
                        c->con_handle);
             }
@@ -261,15 +256,7 @@ static void iv_watchdog(uni_hid_device_t *d)
     while (btstack_linked_list_iterator_has_next(&it)) {
         hci_connection_t *c = (hci_connection_t *)btstack_linked_list_iterator_next(&it);
         uint16_t iv = gap_le_connection_interval(c->con_handle);
-        if (iv == 0) {                              // not LE: a classic (BR/EDR) link.
-            // The Xbox pad connects classic while bluepad32 labels it BLE, so the one-shot
-            // sniff exit at ready can race the pad re-entering sniff; parked + subrated it
-            // delivers reports in ~3s bursts. Re-kick it from here (1 Hz gate above) until
-            // the link-policy write makes active mode stick.
-            if (c->connection_mode != ACL_CONNECTION_MODE_ACTIVE)
-                gap_sniff_mode_exit(c->con_handle);
-            continue;
-        }
+        if (iv == 0) continue;                      // not an LE connection
         static uint16_t last_iv;
         if (iv != last_iv) { last_iv = iv; printf("[ble] interval now %u*1.25ms (handle 0x%04x)\n", iv, c->con_handle); }
         if (iv > 12) {
