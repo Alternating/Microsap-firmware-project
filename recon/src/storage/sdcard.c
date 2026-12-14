@@ -31,10 +31,14 @@ auto_init_mutex(g_sd_mutex);
 // spinlock claim, one mount).
 int sd_ensure_dirs(void)
 {
-    static int s_done;                 // 0 = not run, 1 = mounted ok, -1 = failed
-    if (s_done) return s_done > 0 ? 0 : -1;
-    queue_init_with_spinlock(&g_sd_write_queue, 0x1014, 16,
-                             spin_lock_claim_unused(true));
+    static int s_done;                 // 1 = mounted ok; a failure does NOT latch — the next
+    if (s_done) return 0;              // caller retries the mount (boot-time updater call can
+    static bool s_hw_init;             // hit a card still powering up on console 5V; core1's
+    if (!s_hw_init) {                  // later call must then get a real retry, not the old
+        s_hw_init = true;              // latched -1 that left SD dead for the whole session)
+        queue_init_with_spinlock(&g_sd_write_queue, 0x1014, 16,
+                                 spin_lock_claim_unused(true));
+    }
     // Bus conditioning for cranky cards: SD spec wants DAT1/DAT2 (GPIO13/14 on the bench
     // board's slot) and DO/MISO (GPIO12) held high during SPI-mode init; floating they can
     // keep some cards from ever leaving SD mode. Harmless on hardware that doesn't route them.
@@ -48,7 +52,8 @@ int sd_ensure_dirs(void)
 #endif
            );
     FRESULT r = FR_NOT_READY;
-    for (int try = 0; try < 3 && r != FR_OK; try++) {
+    for (int try = 0; try < 6 && r != FR_OK; try++) {   // ~750ms worst case: a card on console
+                                                        // 5V can need longer than USB bench power
         if (try) sleep_ms(150);
         r = f_mount(&g_fs, "", 1);
         if (r != FR_OK) printf("[sd] f_mount try %d failed: FRESULT=%d\n", try + 1, r);
@@ -60,7 +65,7 @@ int sd_ensure_dirs(void)
     if (ok && ((r = f_mkdir("/Microsap/gameid")) & 0xf7) != 0)   { ok = false; printf("[sd] mkdir gameid: %d\n", r); }
     if (ok && (r = f_chdir("/Microsap")) != FR_OK)               { ok = false; printf("[sd] chdir: %d\n", r); }
     g_storage_status = ok ? 2 : 1;
-    s_done = ok ? 1 : -1;
+    s_done = ok ? 1 : 0;               // failure stays retryable
     return ok ? 0 : -1;
 }
 
