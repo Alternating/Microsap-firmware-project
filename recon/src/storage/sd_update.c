@@ -23,6 +23,7 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 #include "hardware/structs/watchdog.h"
+#include "hardware/structs/psm.h"
 #include "ff.h"
 #include "storage.h"
 
@@ -42,6 +43,7 @@
 
 extern void oled_init(bool rotated);          // oled.c (normally run by core1; safe here on
 extern void oled_show_updating(void);         // core0 pre-launch, core1 re-inits later)
+extern void oled_show_update_progress(unsigned done, unsigned total);
 extern void oled_service(void);
 
 // Bitwise CRC32 (IEEE, reflected). ~200ms for a full image at boot — fine, and no table.
@@ -90,6 +92,10 @@ static void __not_in_flash_func(apply_and_reboot)(uint32_t size)
         flash_range_erase(off, 4096);
         flash_range_program(off, (const uint8_t *)sector, 4096);
     }
+    // WDSEL selects which power domains a watchdog reset actually resets; its reset value is
+    // 0, so a bare TRIGGER resets NOTHING (v1.02 field bug: update applied, then hung white
+    // forever). Mirror the SDK's watchdog_reboot(): everything except ROSC/XOSC.
+    psm_hw->wdsel = PSM_WDSEL_BITS & ~(PSM_WDSEL_ROSC_BITS | PSM_WDSEL_XOSC_BITS);
     watchdog_hw->ctrl = WATCHDOG_CTRL_TRIGGER_BITS;   // immediate reset, plain register write
     while (true) { __asm volatile("nop"); }
 }
@@ -136,6 +142,10 @@ void sd_update_check(void)
         stage_payload(seen * 256u, blk + 32);
         crc = crc32_update(crc, blk + 32, 256);
         seen++;
+        if (declared && (seen & 63) == 0) {    // progress bar every 16KB staged (~12ms frame
+            oled_show_update_progress(seen, declared);   //  on the wire; kicks are coalesced)
+            oled_service();
+        }
     }
     f_close(&f);
 
@@ -170,7 +180,11 @@ void sd_update_check(void)
              (unsigned long)seen, (unsigned long)(seen * 256u), (unsigned long)~crc);
     update_log(line);
     printf("[update] %s\n", line);
-    sleep_ms(100);                             // let the OLED frame + log write settle
+    oled_show_update_progress(1, 1);           // full bar = staging done, applying now
+    for (int i = 0; i < 15; i++) {             // let the frame reach the panel before IRQs go
+        oled_service();                        // off for good in apply_and_reboot
+        sleep_ms(10);
+    }
 
     apply_and_reboot(size);                    // does not return
 }

@@ -230,6 +230,23 @@ void oled_show_updating(void)
     oled_refresh_kick();
 }
 
+// SD update progress: the white "busy" panel with a black bar growing left->right across the
+// middle two pages (rows 24..39). No font exists, so the bar is the progress readout; a full
+// bar means staging is done and the apply/reset phase is running (display freezes there —
+// flash apply runs from RAM with interrupts off and cannot touch I2C).
+void oled_show_update_progress(unsigned done, unsigned total)
+{
+    if (!g_oled_fb || !total) return;
+    unsigned cols = done >= total ? 128 : done * 128u / total;
+    uint16_t *d = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
+    for (int i = 0; i < 1024; i++) d[i] = 0xFF;
+    for (unsigned x = 0; x < cols; x++) {
+        d[3 * 128 + x] = 0x00;
+        d[4 * 128 + x] = 0x00;
+    }
+    oled_refresh_kick();
+}
+
 // Core0 main loop: start a push if a kick is pending and the bus is free. A kick during the push
 // re-arms it. Never waits on the panel.
 void oled_service(void)

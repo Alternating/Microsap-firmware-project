@@ -12,6 +12,7 @@ void oled_init(bool rotated);                 // from 0x10002d64
 
 void oled_refresh_kick(void);                 // from 0x10002eb8: mark the frame stale (any core)
 void oled_show_updating(void);                // SD update in progress: full-lit panel (no font exists)
+void oled_show_update_progress(unsigned done, unsigned total);   // black bar grows across the white panel
 void oled_service(void);                      // core0 loop: present it if stale (DMA, no wait)
 void oled_bootanim_service(void);             // core0 loop: boot animation until first LCD art
 
