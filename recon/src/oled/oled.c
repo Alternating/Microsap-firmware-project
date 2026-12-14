@@ -218,28 +218,59 @@ void oled_refresh_kick(void)
     s_present_pending = true;
 }
 
-// SD firmware update in progress: light every pixel. This firmware has no text font — a
-// full-white panel is an unambiguous "busy, do not power off" signal (the update details go
-// to /Microsap/update.log). The present path sets the I2C STOP flag on its own tx buffer, so
-// plain byte values are correct here. Caller pumps oled_service() to push the frame.
+// SD firmware update starting: the captioned white panel with an empty bar ("busy, do not
+// power off"; details go to /Microsap/update.log). Caller pumps oled_service() to push it.
 void oled_show_updating(void)
 {
-    if (!g_oled_fb) return;
-    uint16_t *d = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
-    for (int i = 0; i < 1024; i++) d[i] = 0xFF;
-    oled_refresh_kick();
+    oled_show_update_progress(0, 1);   // captions up, bar empty
 }
 
-// SD update progress: the white "busy" panel with a black bar growing left->right across the
-// middle two pages (rows 24..39). No font exists, so the bar is the progress readout; a full
-// bar means staging is done and the apply/reset phase is running (display freezes there —
-// flash apply runs from RAM with interrupts off and cannot touch I2C).
+// Minimal caption glyphs for the updater screen only (the firmware has no general font).
+// 5x7 column bytes (LSB = top row), drawn black-on-white doubled to 10x14.
+static const char    s_up_chars[] = "ADEFGIMNPRTUW";
+static const uint8_t s_up_glyphs[][5] = {
+    {0x7E,0x11,0x11,0x11,0x7E}, {0x7F,0x41,0x41,0x22,0x1C}, {0x7F,0x49,0x49,0x49,0x41},
+    {0x7F,0x09,0x09,0x09,0x01}, {0x3E,0x41,0x49,0x49,0x7A}, {0x00,0x41,0x7F,0x41,0x00},
+    {0x7F,0x02,0x0C,0x02,0x7F}, {0x7F,0x04,0x08,0x10,0x7F}, {0x7F,0x09,0x09,0x09,0x06},
+    {0x7F,0x09,0x19,0x29,0x46}, {0x01,0x01,0x7F,0x01,0x01}, {0x3F,0x40,0x40,0x40,0x3F},
+    {0x3F,0x40,0x38,0x40,0x3F},
+};
+
+// Center `s` (uppercase, letters from s_up_chars only) on page pair `page`/`page+1`.
+static void up_caption(uint16_t *d, const char *s, unsigned page)
+{
+    unsigned n = 0; while (s[n]) n++;
+    unsigned x = (128 - n * 12) / 2;
+    for (; *s; s++, x += 12) {
+        const uint8_t *g = NULL;
+        for (unsigned i = 0; s_up_chars[i]; i++)
+            if (s_up_chars[i] == *s) { g = s_up_glyphs[i]; break; }
+        if (!g) continue;
+        for (unsigned c = 0; c < 5; c++) {
+            uint16_t v = 0;                       // 7 rows doubled -> 14-bit column
+            for (unsigned b = 0; b < 7; b++)
+                if (g[c] & (1u << b)) v |= 3u << (2 * b);
+            uint8_t lo = (uint8_t)~v, hi = (uint8_t)~(v >> 8);
+            d[page * 128 + x + 2 * c]           = lo;
+            d[page * 128 + x + 2 * c + 1]       = lo;
+            d[(page + 1) * 128 + x + 2 * c]     = hi;
+            d[(page + 1) * 128 + x + 2 * c + 1] = hi;
+        }
+    }
+}
+
+// SD update screen: white panel, "FIRMWARE" on top, black bar growing left->right across the
+// middle two pages (rows 24..39), "UPDATING" on the bottom. A full bar means staging is done
+// and the apply/reset phase is running (display freezes there — flash apply runs from RAM
+// with interrupts off and cannot touch I2C).
 void oled_show_update_progress(unsigned done, unsigned total)
 {
     if (!g_oled_fb || !total) return;
     unsigned cols = done >= total ? 128 : done * 128u / total;
     uint16_t *d = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
     for (int i = 0; i < 1024; i++) d[i] = 0xFF;
+    up_caption(d, "FIRMWARE", 0);
+    up_caption(d, "UPDATING", 6);
     for (unsigned x = 0; x < cols; x++) {
         d[3 * 128 + x] = 0x00;
         d[4 * 128 + x] = 0x00;
