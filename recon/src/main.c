@@ -54,6 +54,14 @@ int main(void)
     printf("[boot] pin layout: %s  (Maple base GPIO%u)\n",
            g_layout_alternate ? "ALTERNATE (GPIO15 grounded)" : "standard", g_pins.maple_pin);
 
+    // SD firmware update: must run before core1/BT exist (single core, no XIP contention).
+    // Mounts the SD itself; if /Microsap/firmware.uf2 validates, this stages+applies and
+    // RESETS instead of returning. On any rejection it returns and normal boot continues.
+    {
+        extern void sd_update_check(void);
+        sd_update_check();
+    }
+
     button_init(&g_mode_button, 15);      // 0x10003d50  // TODO(verify @0x10000608: button pin)
     usb_host_init();                      // 0x10007f08
     queue_init(&g_kbd_queue, 12, 0x14);   // 0x100091f8 + 0x1000a3d0

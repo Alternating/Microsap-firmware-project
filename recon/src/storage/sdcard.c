@@ -26,8 +26,13 @@ auto_init_mutex(g_sd_mutex);
 #define BTN_LONG_HOLD_US  0x2dc6bfu   // ≈ 3.0 s (@0x10003e38)
 
 // from 0x100039d0
+// Idempotent since the SD-update feature: sd_update_check() mounts on core0 before core1
+// launches, and core1's own call at engine start then becomes a no-op (one queue init, one
+// spinlock claim, one mount).
 int sd_ensure_dirs(void)
 {
+    static int s_done;                 // 0 = not run, 1 = mounted ok, -1 = failed
+    if (s_done) return s_done > 0 ? 0 : -1;
     queue_init_with_spinlock(&g_sd_write_queue, 0x1014, 16,
                              spin_lock_claim_unused(true));
     // Bus conditioning for cranky cards: SD spec wants DAT1/DAT2 (GPIO13/14 on the bench
@@ -55,6 +60,7 @@ int sd_ensure_dirs(void)
     if (ok && ((r = f_mkdir("/Microsap/gameid")) & 0xf7) != 0)   { ok = false; printf("[sd] mkdir gameid: %d\n", r); }
     if (ok && (r = f_chdir("/Microsap")) != FR_OK)               { ok = false; printf("[sd] chdir: %d\n", r); }
     g_storage_status = ok ? 2 : 1;
+    s_done = ok ? 1 : -1;
     return ok ? 0 : -1;
 }
 

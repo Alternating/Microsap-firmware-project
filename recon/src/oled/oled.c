@@ -218,6 +218,18 @@ void oled_refresh_kick(void)
     s_present_pending = true;
 }
 
+// SD firmware update in progress: light every pixel. This firmware has no text font — a
+// full-white panel is an unambiguous "busy, do not power off" signal (the update details go
+// to /Microsap/update.log). The present path sets the I2C STOP flag on its own tx buffer, so
+// plain byte values are correct here. Caller pumps oled_service() to push the frame.
+void oled_show_updating(void)
+{
+    if (!g_oled_fb) return;
+    uint16_t *d = (uint16_t *)(g_oled_fb + FB_DATA_OFF);
+    for (int i = 0; i < 1024; i++) d[i] = 0xFF;
+    oled_refresh_kick();
+}
+
 // Core0 main loop: start a push if a kick is pending and the bus is free. A kick during the push
 // re-arms it. Never waits on the panel.
 void oled_service(void)

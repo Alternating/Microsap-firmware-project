@@ -47,6 +47,7 @@ add_executable(pico2maple
     src/maple/dc_mapping.c
     src/maple/maple_devices.c
     src/storage/sdcard.c
+    src/storage/sd_update.c
     src/storage/settings.c
     src/config/mapping.c
     src/oled/oled.c
