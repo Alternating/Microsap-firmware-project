@@ -82,7 +82,10 @@ static void stage_payload(uint32_t off, const uint8_t *payload)
 // design), a hand-rolled word copy (no memcpy — it may live in flash), and a raw watchdog
 // register write for the reset. XIP reads of the staging region happen BETWEEN flash ops,
 // when the flash is back in execute/read mode.
-static void __not_in_flash_func(apply_and_reboot)(uint32_t size)
+// no_inline is load-bearing: plain __not_in_flash_func got INLINED into flash-resident
+// sd_update_check, so the "RAM" loop ran from XIP and erased its own code at the 0x4000
+// sector (hung both test devices mid-apply, bench UART went silent right after APPLYING).
+static void __no_inline_not_in_flash_func(apply_and_reboot)(uint32_t size)
 {
     static uint32_t sector[4096 / 4];          // .bss: RAM-resident bounce buffer
     save_and_disable_interrupts();             // never restored: we reset at the end
