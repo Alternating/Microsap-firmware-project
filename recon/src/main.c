@@ -211,6 +211,25 @@ int main(void)
                     printf(" %lu", (unsigned long)g_rxdump_dtx[(rs + i) % 24]);
                 printf("\n");
             }
+            {   // bad-checksum frame headers (full frame received, checksum failed):
+                // len,src,dst,cmd of the corrupt frame @ us-after-our-TX-end / our last TX cmd
+                extern uint32_t g_bsdump_hdr[12], g_bsdump_ctx[12];
+                static uint32_t s_bs_seen;
+                uint32_t bs = g_maple_rx_badsum;
+                if (bs != s_bs_seen) {
+                    s_bs_seen = bs;
+                    printf("[bsdump] badsum=%lu newest-last len,src,dst,cmd@dtx/txcmd:",
+                           (unsigned long)bs);
+                    for (int i = 0; i < 12; i++) {
+                        uint32_t h = g_bsdump_hdr[(bs + i) % 12], c = g_bsdump_ctx[(bs + i) % 12];
+                        printf(" %02x,%02x,%02x,%02x@%lu/%02x",
+                               (unsigned)(h & 0xff), (unsigned)((h >> 8) & 0xff),
+                               (unsigned)((h >> 16) & 0xff), (unsigned)(h >> 24),
+                               (unsigned long)(c & 0xffffffu), (unsigned)(c >> 24));
+                    }
+                    printf("\n");
+                }
+            }
             extern volatile uint16_t g_cond_btn_and;
             extern volatile uint8_t g_cond_jx_min, g_cond_jx_max, g_cond_jy_min, g_cond_jy_max;
             printf("[sent] btnAND=%04x jx=%02x-%02x jy=%02x-%02x\n",

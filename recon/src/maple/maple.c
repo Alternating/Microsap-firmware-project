@@ -62,6 +62,9 @@ volatile uint32_t g_maple_tx_wedges;     // TX feed/TXSTALL waits that hit their
 uint32_t g_rxdump_rej[24];               // last 24 rejected RX words (core0 prints)
 uint32_t g_rxdump_dtx[24];               // us since our last TX end, per rejected word
 volatile uint8_t g_rxdump_pending;       // core1 requests a core0-side [rxdump] print
+uint32_t g_bsdump_hdr[12];               // headers of the last 12 bad-checksum frames
+uint32_t g_bsdump_ctx[12];               // frame-start us after prev TX end (24b) | last TX cmd << 24
+volatile uint32_t g_last_tx_hdr;         // header word of our most recent TX frame
 // Heartbeat-interval aggregates of the controller condition actually transmitted.
 volatile uint16_t g_cond_btn_and = 0xffff;
 volatile uint8_t  g_cond_jx_min = 0xff, g_cond_jx_max, g_cond_jy_min = 0xff, g_cond_jy_max;
@@ -386,6 +389,14 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
             expect = (int16_t)byte * 4 + 5;             // len*4 payload + 4 hdr + 1 xor
         else if (idx == expect) {
             if (xorsum == byte) return 0;               // final byte is the checksum
+            {   // bad checksum: we DO have the whole frame — ring-log its header + timing
+                unsigned k = g_maple_rx_badsum % 12;    // (core0 prints; never printf here)
+                g_bsdump_hdr[k] = g_rx_buf[0] | (g_rx_buf[1] << 8) |
+                                  ((uint32_t)g_rx_buf[2] << 16) | ((uint32_t)g_rx_buf[3] << 24);
+                uint64_t dtx = time_us_64() - g_prev_txend_us;   // frame END vs our TX end
+                g_bsdump_ctx[k] = (dtx > 0xffffffu ? 0xffffffu : (uint32_t)dtx) |
+                                  (g_last_tx_hdr & 0xff000000u);
+            }
             g_maple_rx_badsum++;
             return -1;
         }
@@ -420,6 +431,7 @@ volatile uint8_t g_txdump_main_len, g_txdump_vmu_len;
 void maple_tx_frame(maple_pio_ctx_t *tx, const maple_frame_t *frame)
 {
     g_maple_tx_count++;
+    g_last_tx_hdr = frame->header;
     PIO pio = tx->pio;
     uint sm = tx->sm;
     uint pin = g_maple_pin;
