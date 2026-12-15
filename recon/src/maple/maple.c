@@ -281,7 +281,7 @@ static void slot2_service(uint8_t *vmu_buf, uint8_t *vmu_buf2, uint32_t idle_fra
 // maple_rx_frame entry: dca3 DMAs its next frame back-to-back behind our reply (bench
 // 2026-12-12: rejected words timestamped 11-40us after TX end), and an entry-restart
 // destroys the words of a frame that is already arriving.
-void maple_rx_rearm(maple_pio_ctx_t *rx)
+void __no_inline_not_in_flash_func(maple_rx_rearm)(maple_pio_ctx_t *rx)
 {
     PIO pio = rx->pio;
     uint sm = rx->sm;
@@ -299,7 +299,10 @@ void maple_rx_rearm(maple_pio_ctx_t *rx)
 // RX context for the TX-end re-arm (set once at protocol-loop init).
 static maple_pio_ctx_t *s_rearm_rx_ctx;
 
-int maple_rx_frame(maple_pio_ctx_t *rx)
+// RAM-resident: core1 must keep draining the 8-word RX FIFO (~128us at Maple
+// speed) even while core0's prints/reads monopolize the XIP bus; an instruction
+// fetch stall mid-frame overflows the FIFO by a word -> badsum + resync.
+int __no_inline_not_in_flash_func(maple_rx_frame)(maple_pio_ctx_t *rx)
 {
     PIO pio = rx->pio;
     uint sm = rx->sm;
@@ -316,9 +319,11 @@ int maple_rx_frame(maple_pio_ctx_t *rx)
         // here forever.
         {
             uint32_t spins = 0;
-            uint64_t dl = time_us_64() + 250000;
+            // raw timer register, not time_us_64(): that call fetches flash code and
+            // this wait runs between the words of a live frame (wrap-safe 32-bit cmp)
+            uint32_t dl = timer_hw->timerawl + 250000u;
             while (pio->fstat & (1u << (PIO_FSTAT_RXEMPTY_LSB + sm)))
-                if ((++spins & 0x3ff) == 0 && time_us_64() > dl) {
+                if ((++spins & 0x3ff) == 0 && (int32_t)(timer_hw->timerawl - dl) > 0) {
                     g_maple_rx_timeouts++;
                     return -2;
                 }
