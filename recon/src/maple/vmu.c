@@ -234,6 +234,15 @@ int vmu_flush_dirty(vmu_state_t *v)
         static uint64_t s_next_flash_us;
         uint64_t now = time_us_64();
         if (now < s_next_flash_us) return -1;      // deferred; page stays dirty
+        // QUIESCE GATE (bench Crazy Taxi, 2026-12-14): never flash while a save is still
+        // streaming in. The DC sends BLOCK WRITEs every ~20-30 ms during a save; each flush
+        // parks both cores ~60 ms, so a mid-save flush eats the next incoming write frame
+        // ([bsdump]: corrupt len=0x22 cmd=0x0c frames to slot 1) -> game shows "no VMU in
+        // slot 1" and retries. Hold dirty pages in RAM until the VMU has been write-idle
+        // for 1 s, then drain at the usual 1 page / 250 ms pace.
+        extern volatile uint64_t g_last_vmu_write_us;
+        if (g_last_vmu_write_us != 0 && now - g_last_vmu_write_us < 1000000)
+            return -1;                             // save in progress; page stays dirty
         s_next_flash_us = now + 250000;
         struct pageop { uint32_t off; const uint8_t *src; } op = {
             INTERNAL_BANKS_FLASH_OFF + (uint32_t)v->bank * 0x20000 + page * 0x1000,
@@ -272,9 +281,12 @@ int vmu_flush_dirty(vmu_state_t *v)
     return 1;
 }
 
+volatile uint64_t g_last_vmu_write_us;   // last BLOCK_WRITE arrival; gates the flash flush
+
 // from 0x100028a4 — Maple BLOCK_WRITE: 4 phases of 128 bytes per 512B block
 int vmu_block_write(vmu_state_t *v, uint32_t spec, const uint32_t *src, int words)
 {
+    g_last_vmu_write_us = time_us_64();
     if (words > 0) {
         uint32_t off = (((spec >> 16) & 0xff) + (spec & 0xff) * 4) * 0x80;
         uint32_t *dst = (uint32_t *)(v->image + off);
@@ -311,7 +323,8 @@ int vmu_lcd_render_notify(vmu_state_t *v)
 // from 0x10002948
 int vmu_load_bank(vmu_state_t *v, unsigned bank, bool notify)
 {
-    while (vmu_flush_dirty(v))
+    g_last_vmu_write_us = 0;             // bank switch must drain NOW: bypass the quiesce
+    while (vmu_flush_dirty(v))           // gate or this loop would spin against it
         ;
     vmu_load_bank_image(v, bank);
     fill_devinfo_body(v->devinfo_body);          // original re-stores the same bytes
